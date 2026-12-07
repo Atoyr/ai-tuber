@@ -79,6 +79,13 @@ public sealed partial class UtteranceSpeaker
     {
         var anomalies = new List<string>();
         var segments = BuildSegments(approvedText, styles, allowedEmotions, anomalies);
+        return await SpeakAsync(utteranceId, segments, anomalies, ct);
+    }
+
+    // UnifiedSession moderates these exact transformed segments before handing them to the pipeline.
+    internal async Task<UtteranceResult> SpeakAsync(string utteranceId,
+        IReadOnlyList<(SpeechSegment Segment, string Emotion)> segments, IReadOnlyList<string> anomalies, CancellationToken ct)
+    {
         foreach (string anomaly in anomalies)
         {
             _raise(new SessionNotice(DateTimeOffset.Now, "warn", anomaly));

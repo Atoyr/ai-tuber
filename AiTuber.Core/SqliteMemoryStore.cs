@@ -93,6 +93,8 @@ public sealed partial class SqliteMemoryStore
             if (applyRetention) ApplyRetention(connection, tx, DateTimeOffset.UtcNow);
             tx.Commit();
             if (_key is not null && created) RecordNewEncryptedDatabase();
+            // Completes removals committed by this open's retention pass, or left by a crash after an earlier commit.
+            FinishPostCommitCleanup(connection);
             if (applyRetention) MaintainSnapshots(connection);
             return connection;
         }
@@ -217,7 +219,7 @@ public sealed partial class SqliteMemoryStore
             RequireContent(row.Summary);
             Put(c, tx, row);
         }
-        tx.Commit();
+        CommitMutation(c, tx);
         return data;
     }
 
@@ -297,7 +299,7 @@ public sealed partial class SqliteMemoryStore
                 Put(c, tx, peer with { Status = MemoryStatus.Pending, RelatedId = record.Id,
                     Relation = relation, Revision = peer.Revision + 1, UpdatedAt = now });
         }
-        tx.Commit();
+        CommitMutation(c, tx);
         return record;
     }
 
@@ -329,7 +331,7 @@ public sealed partial class SqliteMemoryStore
             ProposedFacts = record.ProposedFacts?.Where(f => summary.Contains(f.Evidence, StringComparison.Ordinal)).ToArray() is { Length: > 0 } kept ? kept : null };
         InvalidateSnapshots(c, tx);
         Put(c, tx, updated);
-        tx.Commit();
+        CommitMutation(c, tx);
         return updated;
     }
 
@@ -341,7 +343,7 @@ public sealed partial class SqliteMemoryStore
         if (record.Revision != revision) throw new MemoryConflictException();
         InvalidateSnapshots(c, tx);
         Put(c, tx, Tombstone(record));
-        tx.Commit();
+        CommitMutation(c, tx);
     }
 
     public int DeleteViewer(ViewerIdentity viewer)
@@ -354,7 +356,7 @@ public sealed partial class SqliteMemoryStore
         var rows = Read(c, tx, "SELECT document FROM memories WHERE persona=$p AND subject=$s AND status<>2", ("$p", PersonaId), ("$s", subject));
         if (rows.Count > 0) InvalidateSnapshots(c, tx);
         foreach (var r in rows) Put(c, tx, Tombstone(r));
-        tx.Commit();
+        CommitMutation(c, tx);
         return rows.Count;
     }
 
@@ -364,7 +366,7 @@ public sealed partial class SqliteMemoryStore
         using var c = Open(applyRetention: false);
         using var tx = c.BeginTransaction(deferred: false);
         int count = ApplyRetention(c, tx, at ?? DateTimeOffset.UtcNow);
-        tx.Commit();
+        CommitMutation(c, tx);
         MaintainSnapshots(c);
         return count;
     }
@@ -489,29 +491,67 @@ public sealed partial class SqliteMemoryStore
     private static string Escape(string text) => string.Concat(text.Select(ch => char.IsControl(ch) ? ' ' : ch)).Replace('<', '＜').Replace('>', '＞');
 
     /// <summary>Delete only the exact verified migration backup, never glob user files or remove the original JSON.
-    /// The source and user-created copies require a separate operator decision.</summary>
+    /// The source and user-created copies require a separate operator decision.
+    /// Returns true when the purge was committed; the file itself is removed right after the commit.</summary>
     public bool PurgeMigrationBackup()
     {
         using var c = Open();
         using var tx = c.BeginTransaction(deferred: false);
         bool removed = PurgeMigrationBackup(c, tx);
-        tx.Commit();
+        CommitMutation(c, tx);
         return removed;
     }
 
+    /// <summary>Verifies the backup and records the purge decision inside <paramref name="tx"/>. The file is NOT deleted
+    /// here: <see cref="FinishMigrationBackupPurge"/> deletes it only after the transaction commits. Deleting inside the
+    /// transaction would lose the backup on a rollback while the committed metadata still claimed it was preserved
+    /// (an operator could then remove the original JSON believing a verified copy still existed).</summary>
     private bool PurgeMigrationBackup(SqliteConnection c, SqliteTransaction tx)
     {
         string? hash = Meta(c, tx, "legacy_sha256");
         string? backup = Meta(c, tx, "backup_path");
         if (string.IsNullOrEmpty(backup) || hash is null) return false;
         if (backup != _legacyPath + ".migration-" + hash + ".bak") throw new InvalidDataException("Unrecognized backup path.");
-        if (File.Exists(backup))
-        {
-            if (Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(backup))) != hash) throw new InvalidDataException("Backup changed; operator action required.");
-            File.Delete(backup);
-        }
+        if (File.Exists(backup) && Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(backup))) != hash)
+            throw new InvalidDataException("Backup changed; operator action required.");
         SetMeta(c, tx, "backup_path", "");
+        SetMeta(c, tx, "backup_purge_pending", backup);
         return true;
+    }
+
+    /// <summary>Deletes the migration backup whose purge is committed. Never throws (retried on the next open).
+    /// Re-verifies the exact path and hash: a copy changed since the decision is kept and reported.</summary>
+    private void FinishMigrationBackupPurge(SqliteConnection c)
+    {
+        if (SkipPostCommitCleanupForTest) return;
+        try
+        {
+            if (string.IsNullOrEmpty(Meta(c, null, "backup_purge_pending"))) return;
+            using var tx = c.BeginTransaction(deferred: false);
+            string? pending = Meta(c, tx, "backup_purge_pending");
+            if (string.IsNullOrEmpty(pending)) { tx.Commit(); return; }
+            string? hash = Meta(c, tx, "legacy_sha256");
+            bool preserved = false;
+            if (hash is null || pending != _legacyPath + ".migration-" + hash + ".bak")
+            {
+                preserved = true; // never delete a path this store did not create
+            }
+            else if (File.Exists(pending))
+            {
+                if ((File.GetAttributes(pending) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 ||
+                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(pending))) != hash)
+                    preserved = true;
+                else
+                    File.Delete(pending);
+            }
+            if (preserved) SetMeta(c, tx, "migration_cleanup_error", "1");
+            SetMeta(c, tx, "backup_purge_pending", "");
+            tx.Commit();
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException)
+        {
+            // The purge decision stays committed; the next open retries.
+        }
     }
 
     private string? Subject(SqliteConnection c, SqliteTransaction? tx, ViewerIdentity viewer, bool forDeletion = false)

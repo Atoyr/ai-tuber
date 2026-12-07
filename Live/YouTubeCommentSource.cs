@@ -273,7 +273,7 @@ public class YouTubeCommentSource : ICommentSource, IDropCounter, ICommentSource
                 int delayMs = page.PollingIntervalMillis > 0 ? page.PollingIntervalMillis : DefaultPollIntervalMs;
                 await Task.Delay(delayMs, ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }

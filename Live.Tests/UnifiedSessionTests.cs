@@ -389,6 +389,86 @@ public sealed class UnifiedSessionTests : IDisposable
         Assert.Contains(events.OfType<SessionNotice>(), n => n.Message.Contains("コメント欠落の可能性"));
     }
 
+    [Theory]
+    [InlineData(false, "safe first。for[joy]bidden。")]
+    [InlineData(true, "safe first。for[joy]bidden。")]
+    [InlineData(false, "safe first。person[joy]@example.com")]
+    [InlineData(true, "safe first。person[joy]@example.com")]
+    [InlineData(false, "safe first。090[joy]12345678")]
+    [InlineData(true, "safe first。090[joy]12345678")]
+    [InlineData(false, "safe first。sk-[joy]syntheticcredential12345")]
+    [InlineData(true, "safe first。sk-[joy]syntheticcredential12345")]
+    public async Task TransformedSpeechIsModeratedInFullBeforeAnySynthesis(bool screenTurn, string raw)
+    {
+        var filter = new ModerationFilter(["forbidden"]);
+        Assert.True(filter.Check(raw, ModerationPurpose.LiveSpeech).Allowed);
+        var chat = new FakeChat { Reply = _ => raw, ImageReply = () => raw };
+        var source = new ManualCommentSource();
+        var sink = new FakeSink();
+        var synth = new FakeSynth();
+        var events = new ConcurrentQueue<LiveEvent>();
+        await using var session = CreateSession(chat, source, screenTurn ? new FakeScreen() : null,
+            sink, events, banned: ["forbidden"], synth: synth);
+        using var cts = new CancellationTokenSource();
+        Task run = session.RunAsync(cts.Token);
+        try
+        {
+            if (!screenTurn) source.Enqueue(new Comment("viewer", "hello"));
+            await WaitFor(() => events.OfType<TurnCompleted>().Any());
+        }
+        finally
+        {
+            cts.Cancel();
+            await run.WaitAsync(Timeout);
+        }
+
+        Assert.All(events.OfType<TurnCompleted>(), t => Assert.Equal("rejected", t.Status));
+        Assert.Empty(synth.Segments); // Even the safe first sentence must never enter synthesis.
+        Assert.Equal(0, sink.Plays);
+        Assert.Empty(events.OfType<SubtitleStarted>());
+        Assert.Empty(events.OfType<ReplySpoken>());
+        Assert.Empty(events.OfType<ScreenCommentarySpoken>());
+        Assert.Empty(events.OfType<StreamNoteSaved>());
+        Assert.DoesNotContain(events.OfType<SessionNotice>(), n => n.Message.Contains(raw));
+    }
+
+    [Fact]
+    public async Task PlaybackStartupFailureDoesNotEmitSubtitlesOrEnterLaterHistory()
+    {
+        var chat = new FakeChat { Reply = _ => "Unheard answer。" };
+        var source = new ManualCommentSource();
+        var events = new ConcurrentQueue<LiveEvent>();
+        await using var session = CreateSession(chat, source, null, new FakeSink { FailBeforeStart = true }, events);
+        using var cts = new CancellationTokenSource();
+        Task run = session.RunAsync(cts.Token);
+        try
+        {
+            source.Enqueue(new Comment("viewer", "first request"));
+            await WaitFor(() => events.OfType<TurnCompleted>().Count() == 1);
+            source.Enqueue(new Comment("viewer", "second request"));
+            await WaitFor(() => events.OfType<TurnCompleted>().Count() == 2);
+        }
+        finally
+        {
+            cts.Cancel();
+            await run.WaitAsync(Timeout);
+        }
+
+        Assert.All(events.OfType<TurnCompleted>(), t =>
+        {
+            Assert.Equal("failed", t.Status);
+            Assert.Null(t.SpokenText);
+        });
+        Assert.Empty(events.OfType<SubtitleStarted>());
+        Assert.Empty(events.OfType<SubtitleEnded>());
+        Assert.Empty(events.OfType<ReplySpoken>());
+        Assert.Empty(events.OfType<StreamNoteSaved>());
+        var laterMessage = Assert.Single(chat.Calls[1]);
+        Assert.Equal("user", laterMessage.Role);
+        Assert.Contains("second request", laterMessage.Content);
+        Assert.DoesNotContain("first request", laterMessage.Content);
+    }
+
     // ---- 組み立て ----
 
     [Fact]
@@ -491,11 +571,13 @@ public sealed class UnifiedSessionTests : IDisposable
 
     private sealed class FakeSynth : ISynthesizer
     {
+        public ConcurrentQueue<SpeechSegment> Segments { get; } = new();
         public Func<string, bool> FailWhen { get; init; } = _ => false;
         public Func<Task>? BeforeFailure { get; init; }
 
         public async Task<byte[]> SynthesizeAsync(SpeechSegment segment, CancellationToken ct = default)
         {
+            Segments.Enqueue(segment);
             if (FailWhen(segment.Text))
             {
                 if (BeforeFailure is not null) await BeforeFailure();

@@ -58,22 +58,61 @@ public sealed class PublishLog
 
     public string FilePath => _path;
 
+    private string LockPath => _path + ".lock";
+    private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(10);
+
     /// <summary>1行追記する (プロセス間ロック付き)。</summary>
     public void Append(PublishLogEntry entry)
+    {
+        EnsureDirectory();
+        using (SafeFile.AcquireLock(LockPath, LockTimeout))
+        {
+            AppendLocked(entry);
+        }
+    }
+
+    /// <summary>
+    /// 公開前の予約: 同じ種類の未解決操作が無ければ Pending を追記し、空を返す。あれば何も書かずにそれらを返す。
+    /// 確認と追記を1つのプロセス間ロック (OS がプロセス終了時に解放するロックファイル) の中で行うため、
+    /// 複数プロセス・複数スレッドの公開処理が同時に確認を通過して二重に公開することはない。
+    /// Pending はディスクへ flush してから返るので、公開中にクラッシュしても未解決として残り、次回の公開を止める。
+    /// </summary>
+    public IReadOnlyList<PublishLogEntry> TryReserve(PublishLogEntry pending)
+    {
+        ArgumentNullException.ThrowIfNull(pending);
+        if (pending.Status != PublishStatus.Pending)
+        {
+            throw new ArgumentException("予約は Pending の記録だけです。", nameof(pending));
+        }
+        EnsureDirectory();
+        using (SafeFile.AcquireLock(LockPath, LockTimeout))
+        {
+            var unresolved = UnresolvedOf(ReadAllLocked(), pending.Kind);
+            if (unresolved.Count > 0)
+            {
+                return unresolved;
+            }
+            AppendLocked(pending);
+            return Array.Empty<PublishLogEntry>();
+        }
+    }
+
+    private void EnsureDirectory()
     {
         string? dir = Path.GetDirectoryName(Path.GetFullPath(_path));
         if (!string.IsNullOrEmpty(dir))
         {
             Directory.CreateDirectory(dir);
         }
-        using (SafeFile.AcquireLock(_path + ".lock", TimeSpan.FromSeconds(10)))
-        using (var stream = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.Read))
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
-        {
-            writer.WriteLine(JsonSerializer.Serialize(entry, JsonOptions));
-            writer.Flush();
-            stream.Flush(flushToDisk: true);
-        }
+    }
+
+    private void AppendLocked(PublishLogEntry entry)
+    {
+        using var stream = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+        writer.WriteLine(JsonSerializer.Serialize(entry, JsonOptions));
+        writer.Flush();
+        stream.Flush(flushToDisk: true);
     }
 
     /// <summary>全行を読む (壊れた行は無視せず例外。成否不明の判断材料を黙って失わない)。</summary>
@@ -83,38 +122,50 @@ public sealed class PublishLog
         {
             return Array.Empty<PublishLogEntry>();
         }
-        var entries = new List<PublishLogEntry>();
-        using (SafeFile.AcquireLock(_path + ".lock", TimeSpan.FromSeconds(10)))
+        using (SafeFile.AcquireLock(LockPath, LockTimeout))
         {
-            int lineNo = 0;
-            foreach (string line in File.ReadLines(_path))
+            return ReadAllLocked();
+        }
+    }
+
+    private IReadOnlyList<PublishLogEntry> ReadAllLocked()
+    {
+        var entries = new List<PublishLogEntry>();
+        if (!File.Exists(_path))
+        {
+            return entries;
+        }
+        int lineNo = 0;
+        foreach (string line in File.ReadLines(_path))
+        {
+            lineNo++;
+            if (string.IsNullOrWhiteSpace(line))
             {
-                lineNo++;
-                if (string.IsNullOrWhiteSpace(line))
-                {
-                    continue;
-                }
-                try
-                {
-                    entries.Add(JsonSerializer.Deserialize<PublishLogEntry>(line, JsonOptions)
-                                ?? throw new JsonException("null"));
-                }
-                catch (JsonException ex)
-                {
-                    throw new InvalidDataException($"公開ログの {lineNo} 行目が壊れています: {Path.GetFullPath(_path)}", ex);
-                }
+                continue;
+            }
+            try
+            {
+                entries.Add(JsonSerializer.Deserialize<PublishLogEntry>(line, JsonOptions)
+                            ?? throw new JsonException("null"));
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidDataException($"公開ログの {lineNo} 行目が壊れています: {Path.GetFullPath(_path)}", ex);
             }
         }
         return entries;
     }
+
+    private static IReadOnlyList<PublishLogEntry> UnresolvedOf(IReadOnlyList<PublishLogEntry> entries, string kind)
+        => entries.GroupBy(e => e.OperationId).Select(g => g.Last())
+                  .Where(e => e.Kind == kind && e.Status is PublishStatus.Pending or PublishStatus.Unknown).ToArray();
 
     /// <summary>操作ごとの最新状態。</summary>
     public IReadOnlyList<PublishLogEntry> Latest()
         => ReadAll().GroupBy(e => e.OperationId).Select(g => g.Last()).ToArray();
 
     /// <summary>未解決 (Pending のまま / Unknown) の操作。これがある間は同じ種類の自動公開をしない。</summary>
-    public IReadOnlyList<PublishLogEntry> Unresolved(string kind)
-        => Latest().Where(e => e.Kind == kind && e.Status is PublishStatus.Pending or PublishStatus.Unknown).ToArray();
+    public IReadOnlyList<PublishLogEntry> Unresolved(string kind) => UnresolvedOf(ReadAll(), kind);
 
     /// <summary>運用者が確認した結果で未解決の操作を確定させる (succeeded / failed のみ)。</summary>
     public PublishLogEntry Resolve(string operationId, PublishStatus status, string? note = null)
@@ -184,7 +235,14 @@ public sealed class PublishCoordinator
             return new PublishOutcome(PublishStatus.DryRun, operationId, "dry-run (公開していません)");
         }
 
-        var unresolved = _log.Unresolved(_kind);
+        // ここで中止要求済みなら送っていない = 失敗確定 (予約もしない)
+        if (ct.IsCancellationRequested)
+        {
+            return new PublishOutcome(PublishStatus.Failed, null, "送信前に中止しました");
+        }
+
+        // 未解決操作の確認と Pending の記録をプロセス間で原子的に行う (同時実行による二重公開の防止)
+        var unresolved = _log.TryReserve(_log.NewEntry(operationId, _kind, PublishStatus.Pending, content, null));
         if (unresolved.Count > 0)
         {
             string ids = string.Join(", ", unresolved.Select(e => e.OperationId));
@@ -194,13 +252,6 @@ public sealed class PublishCoordinator
             { BlockedByUnresolved = true };
         }
 
-        // ここで中止要求済みなら送っていない = 失敗確定
-        if (ct.IsCancellationRequested)
-        {
-            return new PublishOutcome(PublishStatus.Failed, null, "送信前に中止しました");
-        }
-
-        _log.Append(_log.NewEntry(operationId, _kind, PublishStatus.Pending, content, null));
         try
         {
             await publish(ct);

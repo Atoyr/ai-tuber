@@ -1,4 +1,6 @@
 using System.Net;
+using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text;
 using Medoz.Live;
 
@@ -26,6 +28,102 @@ public class YouTubeCommentSourceTests
 
     private static HttpResponseMessage Json(string body, HttpStatusCode status = HttpStatusCode.OK)
         => new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private sealed class AsyncHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => responder(request, ct);
+    }
+
+    private static Task PollingTask(YouTubeCommentSource source)
+        => (Task)typeof(YouTubeCommentSource).GetField("_worker", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(source)!;
+
+    [Fact]
+    public async Task HttpTimeoutRetriesFromLastPageAndRecoversComments()
+    {
+        var requests = new ConcurrentQueue<string>();
+        var notices = new ConcurrentQueue<CommentSourceNotice>();
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int polls = 0;
+        using var handler = new AsyncHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/videos", StringComparison.Ordinal))
+                return Json("""{"items":[{"liveStreamingDetails":{"activeLiveChatId":"CHAT"}}]}""");
+            requests.Enqueue(request.RequestUri.Query);
+            switch (Interlocked.Increment(ref polls))
+            {
+                case 1:
+                    return Json("""{"items":[],"nextPageToken":"cursor","pollingIntervalMillis":1}""");
+                case 2:
+                    await Task.Delay(System.Threading.Timeout.Infinite, ct); // HttpClient's own timeout, not the session token.
+                    throw new InvalidOperationException("unreachable");
+                default:
+                    return Json("""{"items":[{"id":"new","snippet":{"displayMessage":"recovered"},"authorDetails":{"displayName":"viewer"}}],"nextPageToken":"next","pollingIntervalMillis":60000}""");
+            }
+        });
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        var http = (HttpClient)typeof(YouTubeCommentSource).GetField("_http", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(source)!;
+        http.Timeout = TimeSpan.FromMilliseconds(50);
+        source.Notice += notice =>
+        {
+            notices.Enqueue(notice);
+            if (notice.Level == "info") recovered.TrySetResult();
+        };
+        using var cts = new CancellationTokenSource();
+        source.Start(cts.Token);
+        try
+        {
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.False(cts.IsCancellationRequested);
+            Assert.Equal("recovered", Assert.Single(source.Drain(10)).Message);
+            Assert.Equal(3, Volatile.Read(ref polls));
+            Assert.All(requests.Skip(1), query => Assert.Contains("pageToken=cursor", query));
+            Assert.Equal(["warn", "info"], notices.Select(n => n.Level));
+        }
+        finally
+        {
+            cts.Cancel();
+            await PollingTask(source).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionCancellationStopsPollingDuringRequestOrRetryDelay(bool duringRetry)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retrying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var notices = new ConcurrentQueue<CommentSourceNotice>();
+        int polls = 0;
+        using var handler = new AsyncHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/videos", StringComparison.Ordinal))
+                return Json("""{"items":[{"liveStreamingDetails":{"activeLiveChatId":"CHAT"}}]}""");
+            Interlocked.Increment(ref polls);
+            entered.TrySetResult();
+            if (duringRetry) throw new TaskCanceledException("HTTP timeout", new TimeoutException());
+            await Task.Delay(System.Threading.Timeout.Infinite, ct);
+            throw new InvalidOperationException("unreachable");
+        });
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        source.Notice += notice => { notices.Enqueue(notice); retrying.TrySetResult(); };
+        using var cts = new CancellationTokenSource();
+        source.Start(cts.Token);
+        try
+        {
+            await (duringRetry ? retrying.Task : entered.Task).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            cts.Cancel();
+            await PollingTask(source).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        Assert.Equal(1, Volatile.Read(ref polls));
+        Assert.Equal(duringRetry ? 1 : 0, notices.Count);
+        Assert.DoesNotContain(notices, n => n.Level == "info");
+    }
 
     // ---- videoId 抽出 ----
     [Theory]

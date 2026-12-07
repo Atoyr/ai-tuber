@@ -28,9 +28,11 @@ public sealed class SessionDependencies
         = _ => new PuruPuruAvatarAdapter(
             Environment.GetEnvironmentVariable("PURUPURU_URL") is { Length: > 0 } url ? url : "http://127.0.0.1:8223");
 
-    private sealed class OwnedAudioSink(AudioPlayer player) : IAudioSink, IDisposable
+    private sealed class OwnedAudioSink(AudioPlayer player) : IPlaybackStartAwareSink, IDisposable
     {
         public Task PlayAsync(byte[] wav, CancellationToken ct = default) => player.PlayWavAsync(wav, ct);
+        public Task PlayAsync(byte[] wav, Action onStarted, CancellationToken ct = default)
+            => player.PlayWavAsync(wav, onStarted, ct);
         public void Dispose() => player.Dispose();
     }
 }

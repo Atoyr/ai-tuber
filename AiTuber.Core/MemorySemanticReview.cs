@@ -107,7 +107,7 @@ public sealed partial class SqliteMemoryStore
                     Revision = peer.Revision + 1, UpdatedAt = now });
         }
         Put(c, tx, updated);
-        tx.Commit();
+        CommitMutation(c, tx);
         return updated;
     }
 

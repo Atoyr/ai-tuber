@@ -6,7 +6,7 @@ using Microsoft.Data.Sqlite;
 namespace Medoz.AiTuber.Core;
 
 public sealed record MemorySnapshot(string Id, string PersonaId, DateTimeOffset CreatedAt, string Sha256,
-                                    int Format = 1, bool Invalidated = false, string? KeyId = null);
+                                    int Format = 1, bool Invalidated = false, string? KeyId = null, bool RemovalPending = false);
 public sealed record MemoryBackupStatus(int Snapshots, int InvalidatedCopies, bool LegacySourcePreserved,
                                         bool MigrationCopyPreserved, bool AutomaticSnapshotFailed, bool MigrationCleanupFailed = false);
 
@@ -90,10 +90,11 @@ public sealed partial class SqliteMemoryStore
     {
         using (var tx = c.BeginTransaction(deferred: false))
         {
-            foreach (var s in Snapshots(c, tx).Where(s => !s.Invalidated && s.CreatedAt.AddDays(_policy.BackupRetentionDays) <= DateTimeOffset.UtcNow))
-                RemoveSnapshot(c, tx, s);
+            foreach (var s in Snapshots(c, tx).Where(s => !s.Invalidated && !s.RemovalPending && s.CreatedAt.AddDays(_policy.BackupRetentionDays) <= DateTimeOffset.UtcNow))
+                MarkForRemoval(c, tx, s);
             tx.Commit();
         }
+        FinishSnapshotRemovals(c);
         if (_policy.SnapshotIntervalHours == 0 || _policy.BackupRetentionDays == 0) return;
         if (DateTimeOffset.TryParse(Meta(c, null, "snapshot_last"), CultureInfo.InvariantCulture,
                 DateTimeStyles.RoundtripKind, out var last) && last.AddHours(_policy.SnapshotIntervalHours) > DateTimeOffset.UtcNow) return;
@@ -117,9 +118,56 @@ public sealed partial class SqliteMemoryStore
         return result;
     }
 
+    /// <summary>Marks every live snapshot for removal inside the caller's transaction. Files are NOT touched here:
+    /// they are removed by <see cref="FinishSnapshotRemovals"/> only after that transaction commits. A rollback (validation
+    /// failure, exception, crash before commit) also rolls back the mark, so snapshots are never lost for a change that
+    /// did not happen. A crash after commit leaves the mark durable and the next <see cref="Open"/> completes the removal.</summary>
     private void InvalidateSnapshots(SqliteConnection c, SqliteTransaction tx)
     {
-        foreach (var s in Snapshots(c, tx).Where(s => !s.Invalidated)) RemoveSnapshot(c, tx, s);
+        foreach (var s in Snapshots(c, tx).Where(s => !s.Invalidated && !s.RemovalPending)) MarkForRemoval(c, tx, s);
+    }
+
+    private static void MarkForRemoval(SqliteConnection c, SqliteTransaction tx, MemorySnapshot s) =>
+        SetMeta(c, tx, SnapshotPrefix + s.Id, JsonSerializer.Serialize(s with { RemovalPending = true }, Json));
+
+    /// <summary>Test seam: simulates a crash between a committed mutation and the post-commit file removal
+    /// (snapshot files and the migration backup).</summary>
+    internal bool SkipPostCommitCleanupForTest { get; set; }
+
+    /// <summary>Test seam: runs immediately before a mutation commits (throwing simulates a rollback on that path).</summary>
+    internal Action? BeforeMutationCommitForTest { get; set; }
+
+    /// <summary>Commit a mutation, then remove the files (snapshots, migration backup) whose removal it committed.</summary>
+    private void CommitMutation(SqliteConnection c, SqliteTransaction tx)
+    {
+        BeforeMutationCommitForTest?.Invoke();
+        tx.Commit();
+        FinishPostCommitCleanup(c);
+    }
+
+    /// <summary>File removals requested by committed transactions. Also run on every open, so a crash between a
+    /// commit and its file removal is completed by the next process.</summary>
+    private void FinishPostCommitCleanup(SqliteConnection c)
+    {
+        FinishSnapshotRemovals(c);
+        FinishMigrationBackupPurge(c);
+    }
+
+    /// <summary>Removes files of snapshots whose removal mark is committed. Never throws: the mutation that requested
+    /// the removal is already durable, and a failure here leaves the mark for the next open to retry.</summary>
+    private void FinishSnapshotRemovals(SqliteConnection c)
+    {
+        if (SkipPostCommitCleanupForTest) return;
+        try
+        {
+            using var tx = c.BeginTransaction(deferred: false);
+            foreach (var s in Snapshots(c, tx).Where(s => s.RemovalPending && !s.Invalidated)) RemoveSnapshot(c, tx, s);
+            tx.Commit();
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+        {
+            // Retried on the next Open; the committed mark keeps the snapshot excluded from managed retention.
+        }
     }
 
     private void RemoveSnapshot(SqliteConnection c, SqliteTransaction tx, MemorySnapshot s)
@@ -138,7 +186,7 @@ public sealed partial class SqliteMemoryStore
             if (File.Exists(manifest))
             {
                 EnsureOrdinaryFile(manifest);
-                if (JsonSerializer.Deserialize<MemorySnapshot>(File.ReadAllText(manifest), Json) != s)
+                if (JsonSerializer.Deserialize<MemorySnapshot>(File.ReadAllText(manifest), Json) != s with { RemovalPending = false })
                     throw new InvalidDataException("Snapshot manifest changed.");
             }
             // Files have exact registry-derived names and verified contents; no wildcard deletion.
@@ -149,7 +197,7 @@ public sealed partial class SqliteMemoryStore
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
             // Preserve modified/user-owned copies and still allow deletion from the authoritative database.
-            SetMeta(c, tx, SnapshotPrefix + s.Id, JsonSerializer.Serialize(s with { Invalidated = true }, Json));
+            SetMeta(c, tx, SnapshotPrefix + s.Id, JsonSerializer.Serialize(s with { Invalidated = true, RemovalPending = false }, Json));
         }
     }
 
@@ -192,7 +240,7 @@ public sealed partial class SqliteMemoryStore
             foreach (var row in Read(destination, tx, "SELECT document FROM memories WHERE status<>2"))
                 Put(destination, tx, row with { Status = MemoryStatus.Pending, Audience = MemoryAudience.Operator,
                     Revision = row.Revision + 1, UpdatedAt = DateTimeOffset.UtcNow });
-            Exec(destination, tx, "DELETE FROM metadata WHERE key LIKE 'snapshot:%' OR key IN ('backup_path','backup_created','legacy_sha256','snapshot_last','snapshot_error')");
+            Exec(destination, tx, "DELETE FROM metadata WHERE key LIKE 'snapshot:%' OR key IN ('backup_path','backup_created','legacy_sha256','backup_purge_pending','snapshot_last','snapshot_error')");
             SetMeta(destination, tx, "restored_from", snapshot.Id);
             tx.Commit();
         }

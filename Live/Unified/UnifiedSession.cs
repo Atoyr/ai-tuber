@@ -424,8 +424,22 @@ public sealed class UnifiedSession : IAsyncDisposable
         using var speechCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         speechCts.CancelAfter(_limits.SpeechTimeout);
         var styles = new EmotionStyleMap(snap.SpeakerId, snap.EmotionStyleIds);
-        UtteranceResult result = await _speaker.SpeakAsync($"{turnId}-u", approved, styles,
-                                                           snap.EmotionStyleIds.Keys.ToArray(), speechCts.Token);
+        var anomalies = new List<string>();
+        var segments = UtteranceSpeaker.BuildSegments(approved, styles, snap.EmotionStyleIds.Keys.ToArray(), anomalies);
+        if (segments.Count > 0)
+        {
+            // Removing tags can join previously separated parts of a banned word or private value.
+            // Check the entire final utterance before synthesizing even its first sentence.
+            string finalText = string.Concat(segments.Select(s => s.Segment.Text));
+            var purpose = kind == TopicKind.Screen ? ModerationPurpose.Commentary : ModerationPurpose.LiveSpeech;
+            ModerationResult verdict = _filter.Check(finalText, purpose);
+            if (!verdict.Allowed)
+            {
+                Raise(new ReplySkipped(DateTimeOffset.Now, $"フィルタに掛かった{Label(kind)} ({verdict.Reason})"));
+                return new TurnCompleted(DateTimeOffset.Now, turnId, kind, "rejected", null, verdict.Reason);
+            }
+        }
+        UtteranceResult result = await _speaker.SpeakAsync($"{turnId}-u", segments, anomalies, speechCts.Token);
         if (result.Completed)
         {
             return new TurnCompleted(DateTimeOffset.Now, turnId, kind,
