@@ -2,7 +2,7 @@ namespace Medoz.Reflect;
 
 /// <summary>
 /// 生成した人格提案 Markdown の出力先。
-/// このツールは character.md を書き換えず、提案を人間のレビュー用に出すだけ
+/// このツールは soul.md を書き換えず、提案を人間のレビュー用に出すだけ
 /// (「AIが提案し、人間が採用する」= dry-run 原則そのもの)。
 /// </summary>
 public interface IProposalWriter

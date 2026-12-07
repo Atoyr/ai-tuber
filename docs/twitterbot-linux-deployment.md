@@ -1,5 +1,7 @@
 # TwitterBot の Linux (ラズパイ / 軽量VM) 常時運用設計
 
+第4段階の変更 (2026-12-08): 現行の記憶の正本はローカル `memory.sqlite3` で、`memory.json` は一度だけ取り込む原本。この文書の JSON 共有/同期案は現行 SQLite にそのまま適用できない。稼働中の DB の単純コピーや別マシンからの同時書き込みはしない。第4段階はこの Windows マシン内で検証し、Linux ネイティブ SQLite 配布・遠隔同期・本番運用は未検証。[記憶の運用手順](memory-operations.md) を優先する。
+
 ## 目的
 
 X への自律投稿 (TwitterBot) を、配信用 Windows PC とは独立した常時稼働の
@@ -9,7 +11,7 @@ Raspberry Pi または軽量 Linux VM 上で動かし、ランダムな時間 (1
 
 - `TwitterBot` の依存は `AiTuber.Core` / `MultiLLMClient` / `Medoz.X` のみで、
   すべて HttpClient + System.Text.Json ベース。**Windows 依存 (NAudio / Win32) は無く、そのまま Linux で動く**
-- 必要なランタイムファイル: 実行バイナリ + ペルソナディレクトリ (`character.md` + `tweet_system.md` + `persona.json`。`PERSONA_DIR` で指す) + `data/` (memory.json)
+- 必要なランタイムファイル: 実行バイナリ + ペルソナディレクトリ (`soul.md` + `tweet_system.md` + `persona.json`。`PERSONA_DIR` で指す) + `data/` (memory.json)
 - `TweetScheduler.InActiveHours` は `DateTime.Now` を使うため、**ホストのタイムゾーンが Asia/Tokyo であることが必須**
   (UTC のままの VM だと 9〜24時判定がずれる)
 
@@ -80,7 +82,7 @@ dotnet publish TwitterBot -c Release -r linux-arm64 --self-contained -p:PublishS
 ├── TwitterBot              # 発行した単一バイナリ (chmod +x)
 ├── persona/                # ペルソナディレクトリ (ai-tuber-potofu を clone/転送。PERSONA_DIR で指す)
 │   ├── persona.json
-│   ├── character.md
+│   ├── soul.md
 │   └── tweet_system.md
 └── data/
     └── memory.json         # 無ければ初回に自動生成される

@@ -7,6 +7,9 @@ namespace Medoz.Studio.Events;
 /// - イベントはメモリ上のリングバッファ (最大 <see cref="Capacity"/> 件) に蓄積する
 /// - 新規購読者には接続直後にリプレイしてから追記配信する (ページをリロードしてもログが消えない)
 /// - 複数クライアント同時接続に対応。切断した購読者は綺麗に外れる
+/// - 購読者ごとの未送信キューは上限付き (<see cref="SubscriberQueueCapacity"/>)。遅い購読者の分は
+///   古いものから破棄して <see cref="DroppedCount"/> に数える (配信ループ・他の購読者を巻き込まない)
+/// - 同時購読数にも上限 (<see cref="MaxSubscribers"/>) を設ける
 /// リングバッファのロジック自体をユニットテスト対象にする。
 /// </summary>
 public sealed class EventBroker
@@ -14,11 +17,31 @@ public sealed class EventBroker
     /// <summary>リングバッファの最大保持件数。</summary>
     public const int DefaultCapacity = 200;
 
+    /// <summary>購読者1人あたりの未送信イベントの上限。</summary>
+    public const int SubscriberQueueCapacity = 500;
+
+    /// <summary>同時購読数の上限。</summary>
+    public const int MaxSubscribers = 16;
+
+    private long _dropped;
+
     private readonly object _lock = new();
     private readonly Queue<SseEvent> _buffer = new();
     private readonly List<Channel<SseEvent>> _subscribers = new();
 
     public int Capacity { get; }
+
+    /// <summary>遅い購読者のキュー上限超過で破棄したイベントの累計。</summary>
+    public long DroppedCount => Interlocked.Read(ref _dropped);
+
+    /// <summary>現在の購読者数。</summary>
+    public int SubscriberCount
+    {
+        get { lock (_lock) { return _subscribers.Count; } }
+    }
+
+    /// <summary>新しい購読を受け付けられるか (上限未満か)。</summary>
+    public bool CanSubscribe => SubscriberCount < MaxSubscribers;
 
     public EventBroker(int capacity = DefaultCapacity)
     {
@@ -54,7 +77,7 @@ public sealed class EventBroker
         }
         foreach (var channel in targets)
         {
-            // Unbounded チャネルなので TryWrite は完了済みでない限り成功する
+            // 上限付き (DropOldest) なので TryWrite はブロックしない。溢れた分は itemDropped で数える
             channel.Writer.TryWrite(sseEvent);
         }
     }
@@ -70,10 +93,20 @@ public sealed class EventBroker
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct,
         bool replay = true)
     {
-        var channel = Channel.CreateUnbounded<SseEvent>();
+        var channel = Channel.CreateBounded<SseEvent>(
+            new BoundedChannelOptions(SubscriberQueueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+            },
+            _ => Interlocked.Increment(ref _dropped));
         SseEvent[] replayed;
         lock (_lock)
         {
+            if (_subscribers.Count >= MaxSubscribers)
+            {
+                throw new InvalidOperationException($"SSE の同時接続数が上限 ({MaxSubscribers}) に達しています。");
+            }
             replayed = replay ? _buffer.ToArray() : [];
             _subscribers.Add(channel);
         }

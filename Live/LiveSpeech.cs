@@ -11,7 +11,7 @@ public sealed class FilterViolationException : Exception
     public string Sentence { get; }
 
     public FilterViolationException(string sentence)
-        : base($"フィルタに掛かった応答: {sentence}")
+        : base("フィルタに掛かった応答 (本文は表示しません)")
         => Sentence = sentence;
 }
 
@@ -31,10 +31,12 @@ public static class LiveSpeech
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         string currentEmotion = string.Empty;
+        var generated = new StringBuilder();
 
-        await foreach (string sentence in SentenceSplitter.SplitAsync(tokens, ct))
+        await foreach (string sentence in SentenceSplitter.SplitAsync(LiveSession.CancellableTokens(tokens, ct), ct))
         {
-            if (!filter.IsSafe(sentence))
+            generated.Append(sentence);
+            if (!filter.Check(generated.ToString(), ModerationPurpose.LiveSpeech).Allowed)
             {
                 throw new FilterViolationException(sentence);
             }

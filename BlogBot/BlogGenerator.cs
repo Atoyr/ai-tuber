@@ -18,13 +18,15 @@ public class BlogGenerator
     private readonly ModerationFilter _filter;
     private readonly SharedMemory _memory;
     private readonly int _maxAttempts;
+    private readonly string? _topic;
 
-    public BlogGenerator(Persona persona, ModerationFilter filter, SharedMemory memory, int maxAttempts = 3)
+    public BlogGenerator(Persona persona, ModerationFilter filter, SharedMemory memory, int maxAttempts = 3, string? topic = null)
     {
         _persona = persona ?? throw new ArgumentNullException(nameof(persona));
         _filter = filter ?? throw new ArgumentNullException(nameof(filter));
         _memory = memory ?? throw new ArgumentNullException(nameof(memory));
         _maxAttempts = maxAttempts;
+        _topic = topic;
     }
 
     /// <summary>検証を通った記事、または全試行が失敗した場合は null</summary>
@@ -32,10 +34,11 @@ public class BlogGenerator
     {
         for (int attempt = 0; attempt < _maxAttempts; attempt++)
         {
-            MemoryData memory = _memory.Load();
+            var context = _memory.ForTopic(MemoryAudience.Blog, _topic);
+            MemoryData memory = context.History;
             var messages = new List<ChatMessage>
             {
-                new("user", BlogMessages.BuildContext(memory, now.LocalDateTime)),
+                new("user", BlogMessages.BuildContext(memory, now.LocalDateTime) + context.ReferencePrompt),
             };
 
             // 本文800字 + frontmatter 分の余裕を見て多めに確保する
@@ -60,9 +63,12 @@ public class BlogGenerator
                 continue;
             }
             string description = draft.Description is { Length: > 0 } d ? d : draft.Title;
-            if (!_filter.IsSafe(draft.Title) || !_filter.IsSafe(description) || !_filter.IsSafe(draft.Body))
+            ModerationResult verdict = new[] { draft.Title, description, draft.Body }
+                .Select(part => _filter.Check(part, ModerationPurpose.Blog))
+                .FirstOrDefault(r => !r.Allowed) ?? ModerationResult.Pass;
+            if (!verdict.Allowed)
             {
-                Console.WriteLine($"[retry] フィルタに掛かった: {draft.Title}");
+                Console.WriteLine($"[retry] フィルタに掛かった ({verdict.Reason}): {draft.Title}");
                 continue;
             }
             if (memory.RecentPosts.Any(p => p.Title == draft.Title))

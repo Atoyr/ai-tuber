@@ -16,7 +16,8 @@ public class VoicevoxClient
             throw new ArgumentNullException(nameof(baseUrl), "Base URL cannot be null or empty");
         }
         _baseUrl = baseUrl.TrimEnd('/');
-        _httpClient = httpClient ?? new HttpClient();
+        // 応答しないエンジンで発話・停止が無期限に待たないよう期限を設ける (注入時は呼び出し側の設定を尊重)
+        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     /// <summary>

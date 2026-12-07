@@ -1,6 +1,9 @@
 using Medoz.AiTuber.Core;
 using Medoz.Live;
+using Medoz.Live.Evaluation;
+using Medoz.Studio.Observability;
 using Medoz.MultiLLMClient;
+using Medoz.Studio.Sessions;
 using Medoz.Studio.Settings;
 using Medoz.Voicevox;
 
@@ -19,7 +22,8 @@ public sealed class LiveSessionHostException : Exception
 }
 
 /// <summary>GET /api/status の live セクションに使う情報。</summary>
-public sealed record LiveStatus(string State, string? Source, string? PersonaName, DateTimeOffset? StartedAt);
+public sealed record LiveStatus(string State, string? Source, string? PersonaName, DateTimeOffset? StartedAt,
+                                string? SpeechMode = null, long DroppedComments = 0);
 
 /// <summary>
 /// Studio 内で配信セッション (LiveSession) を管理するサービス (docs/studio-architecture.md)。
@@ -32,13 +36,20 @@ public sealed record LiveStatus(string State, string? Source, string? PersonaNam
 /// </summary>
 public sealed class LiveSessionHost : IAsyncDisposable
 {
+    /// <summary>停止 (配信メモ保存を含む) を待つ上限。超えたら資源を強制解放して Faulted にする。</summary>
+    public static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(45);
+
     private readonly StudioSettingsStore _settings;
     private readonly Action<LiveEvent> _onLiveEvent;
+    private readonly SessionCoordinator _coordinator;
     private readonly object _lock = new();
+    private SessionLease? _lease;
+    private Task<LiveStatus>? _stopTask;
 
     private LiveSession? _session;
     private ManualCommentSource? _manualSource;
-    private AudioPlayer? _audioPlayer;
+    private IAudioSink? _audioSink;
+    private readonly SessionDependencies _dependencies;
     private CancellationTokenSource? _cts;
     private Task? _runTask;
     private string? _source;
@@ -48,24 +59,55 @@ public sealed class LiveSessionHost : IAsyncDisposable
     // 最後にロードできたペルソナ名 (セッション停止中も /api/status で表示する)
     private string? _personaName;
 
-    public LiveSessionHost(StudioSettingsStore settings, Action<LiveEvent> onLiveEvent)
+    // 直近のセッションの観測 (停止後も最後の値を表示する。次の開始で置き換える)
+    private volatile SessionObservation? _observation;
+    private volatile LlmUsageMeter? _usage;
+
+    /// <summary>直近 (実行中または最後) のセッションのトークン使用量 (プロバイダ報告値)。未開始なら null。</summary>
+    public LlmUsageTotals? LlmUsage => _usage?.Snapshot();
+
+    private void AttachUsage(IChatClient client, string provider, string model, Action<string> notify)
     {
+        // 運用者が設定した単価・上限 (LLM_PRICE_* / LLM_BUDGET_*) があれば推定料金と上限アラートを付ける。
+        // アラートはログに出すだけで、配信・実況は止めない (docs/llm-budget.md)。設定誤りは開始時エラー。
+        LlmBudgetSettings budget;
+        try { budget = LlmBudgetSettings.FromEnvironment(provider, model); }
+        catch (ArgumentException ex) { throw new LiveSessionHostException(400, $"LLM の単価・予算設定が不正です: {ex.Message}"); }
+        var meter = LlmUsageMeter.Attach(client, budget);
+        meter.BudgetAlert += alert => notify(alert.Describe());
+        var previous = Interlocked.Exchange(ref _usage, meter);
+        previous?.Dispose();
+    }
+
+
+    /// <summary>直近 (実行中または最後) のセッションの観測。</summary>
+    public SessionObservation? Observation => _observation;
+
+    public LiveSessionHost(StudioSettingsStore settings, Action<LiveEvent> onLiveEvent, SessionCoordinator coordinator,
+                           SessionDependencies? dependencies = null)
+    {
+        _dependencies = dependencies ?? new SessionDependencies();
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _onLiveEvent = onLiveEvent ?? throw new ArgumentNullException(nameof(onLiveEvent));
+        _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
     }
 
     /// <summary>現在の実効設定 (エンジンデフォルト &lt; persona.json &lt; 環境変数 &lt; studio.json)。</summary>
     public EffectiveSettings EffectiveSettings()
     {
-        var config = AppConfig.LoadFromEnvironment();
-        var merged = SettingsMerger.Merge(config, _settings.Current());
+        var config = _dependencies.LoadConfig();
+        var studio = _settings.Current();
+        var merged = SettingsMerger.Merge(config, studio);
         // PersonaDir は studio.json が勝つので、その値でペルソナを適用し直す
         try
         {
-            var package = PersonaPackage.Load(merged.PersonaDir);
-            _personaName = package.Manifest.Name;
+            var package = PersonaPackage.Load(merged.PersonaDir, onWarning: _ => { });
+            lock (_lock)
+            {
+                if (_session is null) { _personaName = package.Manifest.Name; }
+            }
             config = (config with { PersonaDir = merged.PersonaDir }).ApplyPersona(package.Manifest);
-            merged = SettingsMerger.Merge(config, _settings.Current());
+            merged = SettingsMerger.Merge(config, studio);
         }
         catch (PersonaLoadException)
         {
@@ -80,21 +122,22 @@ public sealed class LiveSessionHost : IAsyncDisposable
         lock (_lock)
         {
             string state = _session?.State.ToString() ?? (_faulted ? nameof(SessionState.Faulted) : nameof(SessionState.Stopped));
-            return new LiveStatus(state, _source, PersonaNameOrNull(), _startedAt);
+            return new LiveStatus(state, _source, PersonaNameOrNull(), _startedAt,
+                                  _session?.SpeechMode, _session?.DroppedComments ?? 0);
         }
     }
 
     private string? PersonaNameOrNull()
     {
-        if (_personaName is not null)
+        if (_session is not null)
         {
             return _personaName;
         }
-        // 未ロードならロードを試み、失敗したら null (フィールド省略)
+        // 停止中は次回の選択を表示する。実行中の人格名は開始時のスナップショット。
         try
         {
-            var merged = SettingsMerger.Merge(AppConfig.LoadFromEnvironment(), _settings.Current());
-            _personaName = PersonaPackage.Load(merged.PersonaDir).Manifest.Name;
+            var merged = SettingsMerger.Merge(_dependencies.LoadConfig(), _settings.Current());
+            _personaName = PersonaPackage.Load(merged.PersonaDir, onWarning: _ => { }).Manifest.Name;
         }
         catch (PersonaLoadException)
         {
@@ -114,11 +157,37 @@ public sealed class LiveSessionHost : IAsyncDisposable
                     $"配信セッションは既に {_session.State} です。先に停止してください。");
             }
 
+            // 発話資源のリースを原子的に取る (実況・他プロセスと排他)。以降の失敗では必ず解放する
+            SessionLease lease = _coordinator.Acquire("live");
+            try
+            {
+                return StartLocked(source, target, lease);
+            }
+            catch (LiveSessionHostException)
+            {
+                lease.Dispose();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lease.Dispose();
+                throw new LiveSessionHostException(400, $"配信セッションを開始できませんでした: {ex.Message}");
+            }
+        }
+    }
+
+    // _lock 保持中に呼ぶ。失敗時に自分で作った資源は解放してから例外を投げる (リースは呼び出し側が解放)
+    private LiveStatus StartLocked(string source, string? target, SessionLease lease)
+    {
+        {
+
+            _observation?.Dispose();
+            _observation = null;
+
             // --- 実効設定の解決 (デフォルト < persona.json < 環境変数 < studio.json) ---
-            var config = AppConfig.LoadFromEnvironment();
+            var config = _dependencies.LoadConfig();
             var studio = _settings.Current();
-            var preMerge = SettingsMerger.Merge(config, studio);
-            config = config with { PersonaDir = preMerge.PersonaDir, LlmProvider = preMerge.LlmProvider };
+            config = config with { LlmProvider = studio.LlmProvider ?? config.LlmProvider };
 
             if (!new[] { "claude", "gemini", "openai" }.Contains(config.LlmProvider.ToLowerInvariant()))
             {
@@ -132,96 +201,90 @@ public sealed class LiveSessionHost : IAsyncDisposable
             }
 
             // --- ペルソナ (fail fast。不足ファイル名を含むメッセージをそのまま返す) ---
-            PersonaPackage personaPackage;
-            try
-            {
-                personaPackage = PersonaPackage.Load(config.PersonaDir, "live_system.md");
-            }
-            catch (PersonaLoadException ex)
-            {
-                throw new LiveSessionHostException(400, ex.Message);
-            }
-            config = config.ApplyPersona(personaPackage.Manifest);
+            var resolved = StudioActivityRuntime.Load(config, studio, "live_system.md",
+                warning => Emit(new SessionNotice(DateTimeOffset.Now, "warn", warning)));
+            var runtime = resolved.Runtime;
+            config = runtime.Config;
+            var personaPackage = runtime.Package;
             _personaName = personaPackage.Manifest.Name;
-            var effective = SettingsMerger.Merge(config, studio);
+            var effective = resolved.Effective;
 
             // --- コメントソース: 選択ソース + ManualCommentSource の合成 (manual は Manual のみ) ---
             var manualSource = new ManualCommentSource();
-            ICommentSource commentSource;
+            ICommentSource? commentSource = null;
+            IAudioSink? audioSink = null;
             try
             {
-                commentSource = source.ToLowerInvariant() switch
+                commentSource = _dependencies.CreateCommentSource is { } createSource
+                    ? new CompositeCommentSource(createSource(source, target, config), manualSource)
+                    : source.ToLowerInvariant() switch
+                    {
+                        "manual" => manualSource,
+                        "twitch" => new CompositeCommentSource(CreateTwitchSource(target), manualSource),
+                        "youtube" => new CompositeCommentSource(CreateYouTubeSource(target, config), manualSource),
+                        _ => throw new LiveSessionHostException(400,
+                            $"未知のコメントソースです: {source} (manual / twitch / youtube)"),
+                    };
+                var chatClient = _dependencies.CreateChatClient(runtime, effective.LlmModel);
+                AttachUsage(chatClient, config.LlmProvider, effective.LlmModel, text => Emit(new SessionNotice(DateTimeOffset.Now, "warn", text)));
+                var persona = runtime.CreatePersona(chatClient);
+                var filter = runtime.CreateFilter();
+                var memory = runtime.CreateMemory();
+                var synthesizer = _dependencies.CreateSynthesizer(config);
+                audioSink = _dependencies.CreateAudioSink(effective.OutputDevice);
+
+                var options = new LiveSessionOptions
                 {
-                    "manual" => manualSource,
-                    "twitch" => new CompositeCommentSource(CreateTwitchSource(target), manualSource),
-                    "youtube" => new CompositeCommentSource(CreateYouTubeSource(target, config), manualSource),
-                    _ => throw new LiveSessionHostException(400,
-                        $"未知のコメントソースです: {source} (manual / twitch / youtube)"),
+                    CommentBatchSec = effective.CommentBatchSec,
+                    FreetalkAfterSec = effective.FreetalkAfterSec,
+                    FreetalkEnabled = effective.FreetalkEnabled,
+                    SpeakerId = effective.SpeakerId,
+                    EmotionStyleIds = config.EmotionStyleIds,
+                    Paused = effective.Paused,
                 };
+
+                var session = new LiveSession(
+                    options, commentSource, persona, filter, memory, synthesizer, audioSink,
+                    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech);
+                _observation = StudioObservation.Create("live", runtime, effective, session.SpeechMode,
+                    source.ToLowerInvariant(), Emit, "live_system.md");
+                session.EventRaised += Emit;
+                _lease = lease;
+
+                var cts = new CancellationTokenSource();
+                _session = session;
+                _manualSource = manualSource;
+                _audioSink = audioSink;
+                _cts = cts;
+                _source = source.ToLowerInvariant();
+                _startedAt = DateTimeOffset.Now;
+                _faulted = false;
+
+                // バックグラウンドで配信ループを実行。致命例外は Faulted 表示に使う (握って再スローしない)
+                _runTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await session.RunAsync(cts.Token);
+                    }
+                    catch
+                    {
+                        // LiveSession が Faulted へ遷移済み。SessionStateChanged が SSE で通知される
+                    }
+                });
+
+                return new LiveStatus(nameof(SessionState.Starting), _source, _personaName, _startedAt);
             }
-            catch (LiveSessionHostException)
+            catch
             {
-                manualSource.Dispose();
+                try { (audioSink as IDisposable)?.Dispose(); }
+                finally
+                {
+                    try { commentSource?.Dispose(); }
+                    finally { manualSource.Dispose(); }
+                }
                 throw;
             }
-
-            // --- LLM / フィルタ / メモリ / VOICEVOX / 出力デバイス ---
-            IChatClient chatClient = LLMClientFactory.CreateChatClient(
-                config.LlmProvider, config.LlmApiKey, effective.LlmModel);
-            var persona = new Persona(chatClient, personaPackage, "live_system.md");
-            var filter = new ModerationFilter(config.BannedWords);
-            var memory = new SharedMemory(config.MemoryPathFor(personaPackage.Manifest.Slug), config.RecentTweetsKeep);
-            var voicevox = new VoicevoxClient(config.VoicevoxUrl);
-
-            AudioPlayer audioPlayer;
-            try
-            {
-                audioPlayer = new AudioPlayer(effective.OutputDevice); // 部分一致。無ければ候補一覧付き例外
-            }
-            catch (InvalidOperationException ex)
-            {
-                commentSource.Dispose();
-                throw new LiveSessionHostException(400, ex.Message);
-            }
-
-            var options = new LiveSessionOptions
-            {
-                CommentBatchSec = effective.CommentBatchSec,
-                FreetalkAfterSec = effective.FreetalkAfterSec,
-                FreetalkEnabled = effective.FreetalkEnabled,
-                SpeakerId = effective.SpeakerId,
-                EmotionStyleIds = config.EmotionStyleIds,
-                Paused = effective.Paused,
-            };
-
-            var session = new LiveSession(
-                options, commentSource, persona, filter, memory, voicevox, audioPlayer,
-                config.HistoryTurns, config.UseStreaming);
-            session.EventRaised += _onLiveEvent;
-
-            var cts = new CancellationTokenSource();
-            _session = session;
-            _manualSource = manualSource;
-            _audioPlayer = audioPlayer;
-            _cts = cts;
-            _source = source.ToLowerInvariant();
-            _startedAt = DateTimeOffset.Now;
-            _faulted = false;
-
-            // バックグラウンドで配信ループを実行。致命例外は Faulted 表示に使う (握って再スローしない)
-            _runTask = Task.Run(async () =>
-            {
-                try
-                {
-                    await session.RunAsync(cts.Token);
-                }
-                catch
-                {
-                    // LiveSession が Faulted へ遷移済み。SessionStateChanged が SSE で通知される
-                }
-            });
-
-            return new LiveStatus(nameof(SessionState.Starting), _source, _personaName, _startedAt);
         }
     }
 
@@ -247,39 +310,74 @@ public sealed class LiveSessionHost : IAsyncDisposable
         return new YouTubeCommentSource(target, config.YouTubeApiKey);
     }
 
-    /// <summary>配信セッションを停止する (配信メモ保存まで待つ)。</summary>
-    public async Task<LiveStatus> StopAsync()
+    /// <summary>
+    /// 配信セッションを停止する (配信メモ保存まで待つ)。停止処理中の二重 stop は同じ終了処理を待つ。
+    /// 停止が <see cref="StopTimeout"/> を超えたら資源を強制解放して Faulted にする (停止できないことを防ぐ)。
+    /// </summary>
+    public Task<LiveStatus> StopAsync()
     {
-        LiveSession? session;
-        CancellationTokenSource? cts;
-        Task? runTask;
         lock (_lock)
         {
+            if (_stopTask is not null)
+            {
+                return _stopTask;
+            }
             if (_session is null)
             {
                 throw new LiveSessionHostException(409, "配信セッションは開始されていません。");
             }
-            session = _session;
-            cts = _cts;
-            runTask = _runTask;
+            LiveSession session = _session;
+            CancellationTokenSource cts = _cts!;
+            Task? runTask = _runTask;
+            // ロック外で実行する (キャンセルの継続がこのスレッドで走ってもロック順序が崩れないように)
+            _stopTask = Task.Run(() => StopCoreAsync(session, cts, runTask));
+            return _stopTask;
         }
+    }
 
-        cts!.Cancel();
+    private async Task<LiveStatus> StopCoreAsync(LiveSession session, CancellationTokenSource cts, Task? runTask)
+    {
+        bool timedOut = false;
         try
         {
+            cts.Cancel();
             if (runTask is not null)
             {
-                await runTask; // 配信メモ保存 (Stopping → Stopped) まで待つ。致命例外は Task.Run 内で握り済み
+                try
+                {
+                    await runTask.WaitAsync(StopTimeout); // 配信メモ保存 (Stopping → Stopped) まで待つ
+                }
+                catch (TimeoutException)
+                {
+                    timedOut = true;
+                    Emit(new SessionNotice(DateTimeOffset.Now, "error",
+                        $"停止が {StopTimeout.TotalSeconds:0} 秒を超えたため、資源を強制的に解放しました"));
+                }
             }
         }
         finally
         {
-            bool faulted = session!.State == SessionState.Faulted;
-            await session.DisposeAsync(); // コメントソース (Manual 含む) はここで破棄される
+            bool faulted = timedOut || session.State == SessionState.Faulted;
+            session.EventRaised -= Emit;
+            try
+            {
+                await session.DisposeAsync(); // コメントソース (Manual 含む) はここで破棄される
+            }
+            catch (Exception ex)
+            {
+                Emit(new SessionNotice(DateTimeOffset.Now, "error", $"コメントソースの破棄に失敗: {ex.Message}"));
+            }
             lock (_lock)
             {
-                _audioPlayer?.Dispose(); // Studio が作った出力デバイスの後始末
-                _audioPlayer = null;
+                try
+                {
+                    (_audioSink as IDisposable)?.Dispose(); // Studio が作った出力デバイスの後始末
+                }
+                catch (Exception)
+                {
+                    // 出力デバイスの破棄失敗でリース解放を止めない
+                }
+                _audioSink = null;
                 _session = null;
                 _manualSource = null;
                 _cts = null;
@@ -287,8 +385,15 @@ public sealed class LiveSessionHost : IAsyncDisposable
                 _source = null;
                 _startedAt = null;
                 _faulted = faulted;
+                _lease?.Dispose();
+                _lease = null;
+                _stopTask = null;
             }
-            cts.Dispose();
+            if (!timedOut)
+            {
+                cts.Dispose(); // 期限切れ時はループがまだトークンを参照しうるので破棄しない
+            }
+            _observation?.Dispose();
         }
         return Status();
     }
@@ -305,7 +410,10 @@ public sealed class LiveSessionHost : IAsyncDisposable
         {
             throw new LiveSessionHostException(409, "配信セッションが開始されていないため、コメントを注入できません。");
         }
-        manual.Enqueue(new Comment(author, text));
+        if (!manual.Enqueue(new Comment(author, text)))
+        {
+            throw new LiveSessionHostException(400, "空のコメントは注入できません。");
+        }
     }
 
     /// <summary>実行中セッションがあれば即時反映系の設定を反映する (無ければ何もしない)。</summary>
@@ -326,6 +434,13 @@ public sealed class LiveSessionHost : IAsyncDisposable
         });
     }
 
+    private void Emit(LiveEvent evt)
+    {
+        _observation?.Observe(evt); // 例外を投げない
+        try { _onLiveEvent(evt); }
+        catch { /* UI の障害で資源の所有権や停止処理を壊さない。 */ }
+    }
+
     public async ValueTask DisposeAsync()
     {
         bool running;
@@ -344,5 +459,6 @@ public sealed class LiveSessionHost : IAsyncDisposable
                 // 停止済みなら何もしない
             }
         }
+        _observation?.Dispose(); // 期限超過の強制停止でも記録ファイルを閉じる
     }
 }

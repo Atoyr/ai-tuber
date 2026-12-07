@@ -3,8 +3,8 @@ using Medoz.MultiLLMClient;
 using Medoz.Reflect;
 
 // 人格育成の振り返り・壁打ちツール。
-// character.md への追記・修正提案を生成する。提案は data/<slug>/persona-proposals/ に Markdown で出るだけで、
-// character.md は書き換えない(採用するかは人間が判断する = dry-run 原則)。
+// soul.md への追記・修正提案を生成する。提案は data/<slug>/persona-proposals/ に Markdown で出るだけで、
+// soul.md は書き換えない(採用するかは人間が判断する = dry-run 原則)。
 //
 // 実行:
 //   dotnet run --project Reflect                    # 記憶(配信メモ等)から提案を生成して保存
@@ -12,6 +12,17 @@ using Medoz.Reflect;
 //   dotnet run --project Reflect -- --interview     # 壁打ち: AIの質問に答えて人格を掘り下げ、/done で提案化
 //   dotnet run --project Reflect -- --provider gemini
 
+string? topic = null;
+int topicIndex = Array.IndexOf(args, "--topic");
+if (topicIndex >= 0)
+{
+    if (topicIndex + 1 >= args.Length || string.IsNullOrWhiteSpace(args[topicIndex + 1]) || args[topicIndex + 1].StartsWith("--"))
+    {
+        Console.WriteLine("--topic には検索する話題を指定してください。");
+        return 1;
+    }
+    topic = args[topicIndex + 1];
+}
 var config = AppConfig.LoadFromEnvironment();
 
 int providerIndex = Array.IndexOf(args, "--provider");
@@ -41,25 +52,27 @@ bool interviewMode = args.Contains("--interview");
 string modeFile = interviewMode ? "interview_system.md" : "reflect_system.md";
 
 // ペルソナパッケージをロードする。モードの md が無ければここで fail fast
-PersonaPackage personaPackage;
+ActivityRuntime runtime;
 try
 {
-    personaPackage = PersonaPackage.Load(config.PersonaDir, modeFile);
+    runtime = ActivityRuntime.Load(config, modeFile);
 }
 catch (PersonaLoadException ex)
 {
     Console.WriteLine(ex.Message);
     return 1;
 }
-config = config.ApplyPersona(personaPackage.Manifest);
+config = runtime.Config;
+var personaPackage = runtime.Package;
 Console.WriteLine($"ペルソナ: {personaPackage.Manifest.Name} ({config.PersonaDir})");
 
-IChatClient chatClient = LLMClientFactory.CreateChatClient(config.LlmProvider, config.LlmApiKey, config.LlmModel);
+IChatClient chatClient = runtime.CreateChatClient();
 Console.WriteLine($"LLM: {config.LlmProvider} ({config.LlmModel})");
 
-var persona = new Persona(chatClient, personaPackage, modeFile);
-var filter = new ModerationFilter(config.BannedWords);
-var memory = new SharedMemory(config.MemoryPathFor(personaPackage.Manifest.Slug));
+var persona = runtime.CreatePersona(chatClient);
+var filter = runtime.CreateFilter();
+var memory = runtime.CreateMemory();
+await using var memoryMaintenance = new MemoryMaintenance(() => memory.Store);
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -77,8 +90,8 @@ ReflectionResult? result;
 try
 {
     result = interviewMode
-        ? await RunInterviewAsync(persona, filter, memory, personaPackage.CharacterPrompt, now, cts.Token)
-        : await new ReflectionGenerator(persona, filter, memory, personaPackage.CharacterPrompt)
+        ? await RunInterviewAsync(persona, filter, memory, personaPackage.SoulPrompt, now, topic, cts.Token)
+        : await new ReflectionGenerator(persona, filter, memory, personaPackage.SoulPrompt, topic: topic)
               .GenerateAsync(now, cts.Token);
 }
 catch (OperationCanceledException)
@@ -106,7 +119,7 @@ return 0;
 // /quit・入力終了(Ctrl+C 等)は null を返し、何も保存しない。
 static async Task<ReflectionResult?> RunInterviewAsync(
     Persona persona, ModerationFilter filter, SharedMemory memory,
-    string characterPrompt, DateTime now, CancellationToken ct)
+    string characterPrompt, DateTime now, string? topic, CancellationToken ct)
 {
     Console.WriteLine();
     Console.WriteLine("壁打ちモード: AI の質問に答えてキャラクターを掘り下げます。");
@@ -115,8 +128,11 @@ static async Task<ReflectionResult?> RunInterviewAsync(
     Console.WriteLine();
 
     var session = new InterviewSession(persona, filter);
+    var context = memory.ForTopic(MemoryAudience.Reflect, topic);
+    if (context.ReferencePrompt.Length > 0)
+        context.History.StreamNotes.Add(new StreamNote("unknown", context.ReferencePrompt));
 
-    string question = await session.StartAsync(characterPrompt, memory.Load(), now, ct);
+    string question = await session.StartAsync(characterPrompt, context.History, now, ct);
     Console.WriteLine($"[壁打ち] {question}");
 
     while (true)

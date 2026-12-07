@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Medoz.AiTuber.Core;
 
 namespace Medoz.BlogBot;
 
@@ -42,17 +43,29 @@ public sealed class GitBlogPublisher : IBlogPublisher
 
     public async Task PublishAsync(BlogPost post, CancellationToken ct = default)
     {
-        // リモートの先行変更 (手動記事追加など) と衝突しないよう、書き込む前に最新化する
-        await RunGitAsync(ct, "pull", "--ff-only");
+        string relative;
+        try
+        {
+            // リモートの先行変更 (手動記事追加など) と衝突しないよう、書き込む前に最新化する
+            await RunGitAsync(ct, "pull", "--ff-only");
 
-        string postsDir = Path.Combine(_repoPath, "content", "posts");
-        Directory.CreateDirectory(postsDir);
-        string path = ResolveUniquePath(postsDir, post.FileName);
-        File.WriteAllText(path, BlogMessages.BuildMarkdown(post));
+            string postsDir = Path.Combine(_repoPath, "content", "posts");
+            Directory.CreateDirectory(postsDir);
+            string path = ResolveUniquePath(postsDir, post.FileName);
+            File.WriteAllText(path, BlogMessages.BuildMarkdown(post));
 
-        string relative = Path.GetRelativePath(_repoPath, path).Replace('\\', '/');
-        await RunGitAsync(ct, "add", relative);
-        await RunGitAsync(ct, "commit", "-m", $"post: {post.Title}");
+            relative = Path.GetRelativePath(_repoPath, path).Replace('\\', '/');
+            await RunGitAsync(ct, "add", relative);
+            await RunGitAsync(ct, "commit", "-m", $"post: {post.Title}");
+            ct.ThrowIfCancellationRequested();
+        }
+        catch (Exception ex)
+        {
+            // push より前の失敗・中止はリモートに何も送っていない = 公開されていないことが確定
+            throw new PublishRejectedException($"push 前に失敗しました (公開されていません): {ex.Message}", ex);
+        }
+
+        // push の失敗・中断・タイムアウトはリモートに反映されたか分からない = 成否不明として伝播する
         await RunGitAsync(ct, "push");
         Console.WriteLine($"[公開完了] {relative}");
     }

@@ -16,7 +16,23 @@ using Medoz.TwitterBot;
 //   dotnet run --project TwitterBot -- --once       # 1回だけ生成・投稿して終了 (動作確認用・時間帯チェックなし)
 //   dotnet run --project TwitterBot -- --scheduled  # 時間帯 (9〜24時) 内なら1回投稿して終了 (systemd timer 用)
 //   dotnet run --project TwitterBot -- --provider gemini
+//   dotnet run --project TwitterBot -- --publish-status                        # 成否不明の投稿を一覧
+//   dotnet run --project TwitterBot -- --resolve-publish <操作ID> succeeded    # X 上で確認した結果で確定
+//
+// 公開の状態管理: 投稿前に操作 ID を data/<slug>/publish-log.jsonl に記録し、成功・失敗・成否不明を追記する。
+// 成否不明 (タイムアウト等) の操作があると、運用者が確定させるまで自動投稿しない (重複投稿の防止)。
 
+string? topic = null;
+int topicIndex = Array.IndexOf(args, "--topic");
+if (topicIndex >= 0)
+{
+    if (topicIndex + 1 >= args.Length || string.IsNullOrWhiteSpace(args[topicIndex + 1]) || args[topicIndex + 1].StartsWith("--"))
+    {
+        Console.WriteLine("--topic には検索する話題を指定してください。");
+        return 1;
+    }
+    topic = args[topicIndex + 1];
+}
 var config = AppConfig.LoadFromEnvironment();
 
 // --provider <claude|gemini|openai> で環境変数 LLM_PROVIDER を上書きできる
@@ -44,26 +60,33 @@ if (string.IsNullOrEmpty(config.LlmApiKey))
 }
 
 // ペルソナパッケージ (人格・追加禁止ワード) をロードする。不足があればここで fail fast
-PersonaPackage personaPackage;
+ActivityRuntime runtime;
 try
 {
-    personaPackage = PersonaPackage.Load(config.PersonaDir, "tweet_system.md");
+    runtime = ActivityRuntime.Load(config, "tweet_system.md");
 }
 catch (PersonaLoadException ex)
 {
     Console.WriteLine(ex.Message);
     return 1;
 }
-config = config.ApplyPersona(personaPackage.Manifest);
+config = runtime.Config;
+var personaPackage = runtime.Package;
 Console.WriteLine($"ペルソナ: {personaPackage.Manifest.Name} ({config.PersonaDir})");
 
-IChatClient chatClient = LLMClientFactory.CreateChatClient(config.LlmProvider, config.LlmApiKey, config.LlmModel);
+IChatClient chatClient = runtime.CreateChatClient();
 Console.WriteLine($"LLM: {config.LlmProvider} ({config.LlmModel})");
 
-var persona = new Persona(chatClient, personaPackage, "tweet_system.md");
-var filter = new ModerationFilter(config.BannedWords);
-var memory = new SharedMemory(config.MemoryPathFor(personaPackage.Manifest.Slug), config.RecentTweetsKeep);
-var generator = new TweetGenerator(persona, filter, memory);
+var persona = runtime.CreatePersona(chatClient);
+var filter = runtime.CreateFilter();
+var memory = runtime.CreateMemory();
+await using var memoryMaintenance = new MemoryMaintenance(() => memory.Store);
+var generator = new TweetGenerator(persona, filter, memory, topic: topic);
+var publishLog = new PublishLog(PublishLog.PathFor(config, personaPackage.Manifest.Slug));
+if (PublishCli.Handle(args, publishLog, TweetPublishService.Kind, Console.Out) is int publishCliExit)
+{
+    return publishCliExit;
+}
 
 ITweetPoster poster;
 if (config.TweetDryRun)
@@ -139,15 +162,15 @@ Console.WriteLine("Twitter自律投稿ボット終了");
 return 0;
 
 // 1回だけ生成して投稿する (Python版 post_once 相当)。生成に3回失敗したらスキップ。
+// 公開結果は publish-log.jsonl に記録し、確定成功 (または dry-run) のときだけ直近ツイートに記録する。
 async Task PostOnceAsync()
 {
-    string? text = await generator.GenerateAsync(DateTime.Now, cts.Token);
-    if (text is null)
+    var service = new TweetPublishService(generator, poster, memory, publishLog, config.TweetDryRun);
+    PublishOutcome? outcome = await service.PostOnceAsync(DateTime.Now, cts.Token);
+    if (outcome is null)
     {
         Console.WriteLine("生成に3回失敗したため今回はスキップ");
         return;
     }
-
-    await poster.PostAsync(text, cts.Token);
-    memory.AddTweet(text);
+    Console.WriteLine($"[{outcome.Status}] {outcome.Message}{(outcome.OperationId is null ? "" : $" (操作ID: {outcome.OperationId})")}");
 }

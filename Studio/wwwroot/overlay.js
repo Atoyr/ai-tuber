@@ -55,6 +55,8 @@ function subtitleDuration(text) {
 }
 
 let subtitleTimer = null;
+// 再生終了後に字幕を残す時間 (統合セッションの subtitle-end 用)
+const SUBTITLE_LINGER_MS = 1500;
 
 function showSubtitle(rawText) {
   if (!SHOW_SUBTITLE) return;
@@ -156,8 +158,22 @@ function connectEvents() {
     });
   };
 
-  bind("reply", (payload) => showSubtitle(payload.text));
-  bind("commentary", (payload) => showSubtitle(payload.text));
+  // synced (統合セッション) の reply / commentary は再生後の記録なので字幕にしない。
+  // 字幕は実際の再生開始 (subtitle) で出し、再生終了 (subtitle-end) で少し残して消す
+  bind("reply", (payload) => { if (!payload.synced) showSubtitle(payload.text); });
+  bind("commentary", (payload) => { if (!payload.synced) showSubtitle(payload.text); });
+  let currentSegment = null;
+  bind("subtitle", (payload) => {
+    currentSegment = `${payload.utteranceId}#${payload.segment}`;
+    showSubtitle(payload.text);
+  });
+  bind("subtitle-end", (payload) => {
+    if (currentSegment !== `${payload.utteranceId}#${payload.segment}`) return;
+    currentSegment = null;
+    // 中断・失敗はすぐ消す。完了は読み終わるまで少しだけ残す (次の文が来たら置き換わる)
+    if (subtitleTimer) clearTimeout(subtitleTimer);
+    subtitleTimer = setTimeout(hideSubtitle, payload.outcome === "completed" ? SUBTITLE_LINGER_MS : 0);
+  });
   bind("comments", (payload) => {
     for (const comment of payload.comments || []) {
       appendComment(comment.author, comment.text);

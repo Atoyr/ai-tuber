@@ -36,7 +36,7 @@ Claude API を頭脳とする AITuber(AIバーチャル配信者)。
 
 ## 必ず守るルール
 
-- **キャラ人格は `PERSONA_DIR` の `character.md` が唯一の真実**(ペルソナリポジトリで管理)。人格・口調をC#コードにハードコードしない。モード別指示は同ディレクトリの `live_system.md` / `tweet_system.md` に分離
+- **キャラ人格は `PERSONA_DIR` の `soul.md` が唯一の真実** (schema v1: 未配置時のみ旧 `character.md` を警告付きで互換読み込み。両方あれば soul.md のみ)(ペルソナリポジトリで管理)。人格・口調をC#コードにハードコードしない。モード別指示は同ディレクトリの `live_system.md` / `tweet_system.md` に分離
 - **外部投稿・発話を伴うモードは dry-run がデフォルト**。環境変数で明示的に本番化する設計にする
 - **禁止ワードフィルタ(ModerationFilter)は Live / Twitter / GameCommentary で共通のクラスを使う**
 - プラットフォーム依存部(コメント取得元、投稿先)はインターフェースで抽象化する(例: `ICommentSource`)
@@ -58,4 +58,7 @@ Claude API を頭脳とする AITuber(AIバーチャル配信者)。
 - Studio(配信コントロールパネル / ローカル Web UI)の設計: @docs/studio-architecture.md
 - ペルソナ外部化(人格の別リポジトリ管理)の設計: @docs/persona-architecture.md
 - 配信 E2E テストと画面表示の AI 検証(StageCheck)の設計: @docs/e2e-test-architecture.md
+- 配信の評価記録と振り返り (第5段階・`Evaluate/` CLI): @docs/evaluation.md。実装状況の一覧は docs/status.md
+- 実機検証の準備 (前提・コマンド・準備状況の確認 `scripts/readiness-probe.ps1`): docs/device-validation.md
+- 任意機能: 記憶 DB の暗号化 docs/memory-encryption.md / LLM の推定料金と上限アラート docs/llm-budget.md
 - タスクと進捗: @docs/implementation-plan.md (完了したら [x] を付けて更新する)

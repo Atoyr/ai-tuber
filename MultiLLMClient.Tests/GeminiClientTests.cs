@@ -135,7 +135,7 @@ public class GeminiClientTests
             "data: " + CandidatesResponse("こんに") + "\n" +
             "\n" +
             "data: " + CandidatesResponse("ちは!") + "\n" +
-            "\n";
+            "\n" + "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
 
         var (client, handler) = CreateClient(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {

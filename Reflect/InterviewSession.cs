@@ -5,7 +5,7 @@ namespace Medoz.Reflect;
 
 /// <summary>
 /// 壁打ちセッション: インタビュアー(LLM)と開発者の対話履歴を管理し、
-/// 最後に会話全体を character.md への提案 (ReflectionResult) にまとめる。
+/// 最後に会話全体を soul.md への提案 (ReflectionResult) にまとめる。
 /// まとめは 生成 → JSONパース → 禁止ワード検査 で失敗したら再試行 (ReflectionGenerator と同じ方針)。
 /// 失敗した試行の応答は履歴に残さない。
 /// </summary>
@@ -67,13 +67,14 @@ public class InterviewSession
                 continue;
             }
 
-            // 提案は character.md に反映されうるので、共通の禁止ワードフィルタを通す
-            string? banned = ReflectionMessages.AllTexts(result)
-                .Select(_filter.FindBannedWord)
-                .FirstOrDefault(w => w is not null);
-            if (banned is not null)
+            // 提案は soul.md に反映されうるので、共通の出力審査 (禁止ワード・個人情報・長さ) を通す
+            string? rejected = ReflectionMessages.AllTexts(result)
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => _filter.Check(t, ModerationPurpose.Reflect))
+                .FirstOrDefault(r => !r.Allowed)?.Reason;
+            if (rejected is not null)
             {
-                Console.WriteLine($"[retry] 禁止ワードを含む提案: {banned}");
+                Console.WriteLine($"[retry] 審査に通らない提案 ({rejected})");
                 continue;
             }
 

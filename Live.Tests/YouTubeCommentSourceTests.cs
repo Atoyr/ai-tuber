@@ -118,6 +118,45 @@ public class YouTubeCommentSourceTests
     }
 
     [Fact]
+    public async Task FetchMessages_UsesChannelIdForViewerIdentityAndNeverFallsBackToDisplayName()
+    {
+        var handler = new FakeHandler(_ => Json("""
+            {"items":[
+              {"snippet":{"displayMessage":"nebula"},"authorDetails":{"displayName":"Same","channelId":"UCabcdefghijklmnopqrstuv"}},
+              {"snippet":{"displayMessage":"nebula"},"authorDetails":{"displayName":"Same"}},
+              {"snippet":{"displayMessage":"nebula"}}
+            ]}
+            """));
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        var page = await source.FetchMessagesAsync("CHAT_ID", null, CancellationToken.None);
+        Assert.Equal("UCabcdefghijklmnopqrstuv", page.Comments[0].ViewerId);
+        Assert.Null(page.Comments[1].ViewerId);
+        Assert.Null(page.Comments[2].ViewerId);
+        Assert.DoesNotContain("UCabcdefghijklmnopqrstuv", System.Text.Json.JsonSerializer.Serialize(page.Comments));
+    }
+
+    [Fact]
+    public async Task FetchMessages_KeepsMessageIdAndPublishedAt_ForDeduplication()
+    {
+        var handler = new FakeHandler(_ => Json("""
+            {
+              "items": [
+                { "id": "MSG1", "snippet": { "displayMessage": "やあ", "publishedAt": "2026-12-08T11:00:00.5Z" },
+                  "authorDetails": { "displayName": "太郎" } }
+              ]
+            }
+            """));
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+
+        var page = await source.FetchMessagesAsync("CHAT_ID", pageToken: null, CancellationToken.None);
+
+        var comment = Assert.Single(page.Comments);
+        Assert.Equal("youtube:MSG1", comment.Id);
+        Assert.Equal("youtube", comment.Source);
+        Assert.Equal(new DateTimeOffset(2026, 12, 8, 11, 0, 0, 500, TimeSpan.Zero), comment.SentAt);
+    }
+
+    [Fact]
     public async Task FetchMessages_SkipsItemsWithoutDisplayMessage()
     {
         // displayMessage の無いイベント (スーパーチャットの金額のみ等) はスキップされる

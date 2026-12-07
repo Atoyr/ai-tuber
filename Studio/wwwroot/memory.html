@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>記憶の確認 — AITuber Studio</title><link rel="stylesheet" href="memory.css"></head>
+<body><main>
+<p><a href="/">← Studio</a></p><h1>記憶の確認</h1>
+<p>生成された候補は承認するまで想起されません。出所・不確実性・矛盾を確認してください。人格ファイルは変更しません。</p>
+<p>個人情報・秘密・センシティブな推測を入力しないでください。視聴者別記憶は既定無効です。有効時は下記の告知と削除方法を配信で案内してください。</p>
+<p id="policy"></p><p id="message" role="status" aria-live="polite"></p>
+<nav><button id="reload">再読み込み</button> <button id="previous">前の100件</button> <button id="next">次の100件</button>
+<button id="retention">期限切れを削除</button> <button id="purge">検証済み移行バックアップを削除</button></nav>
+<p>削除は SQLite 内の本文・人物キー・出所を消去します。原本の memory.json、利用者のコピー、外部バックアップ、配信ログや既に送信した LLM 入力は別途対応が必要です。</p>
+<details><summary>手動で候補を作る</summary><form id="candidate-form">
+<label>要約 (400字以内)<textarea id="candidate-summary" maxlength="400" required></textarea></label>
+<label>事実キー (任意・同じキーで異なる要約は矛盾候補)<input id="fact-key" maxlength="128" pattern="[a-zA-Z0-9_.:-]+"></label>
+<label>公開範囲<select id="candidate-audience"><option value="0">運用者のみ</option><option value="1">ライブ</option><option value="2">X</option><option value="4">ブログ</option><option value="8">Reflect</option><option value="15">全用途</option></select></label>
+<label>視聴者 (任意)<select id="viewer-platform"><option value="">指定しない</option><option value="twitch">Twitch</option><option value="youtube">YouTube</option></select></label>
+<label>安定した提供元 ID (表示名を入力しない)<input id="viewer-id" maxlength="128" autocomplete="off"></label>
+<button type="submit">保留候補を保存</button></form></details>
+<details><summary>視聴者の記憶をまとめて削除</summary><form id="viewer-delete-form">
+<label>プラットフォーム<select id="delete-platform"><option value="twitch">Twitch</option><option value="youtube">YouTube</option></select></label>
+<label>安定した提供元 ID<input id="delete-viewer-id" maxlength="128" required autocomplete="off"></label>
+<button type="submit">この視聴者の記憶を削除</button></form></details>
+<div id="records"></div></main><script src="memory.js"></script></body></html>

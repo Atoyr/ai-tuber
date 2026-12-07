@@ -41,6 +41,60 @@ public class ReflectionGeneratorTests : IDisposable
     private static string Json(string add) =>
         $"{{\"observations\": [\"気づき\"], \"proposals\": [{{\"section\": \"性格の核\", \"add\": \"{add}\", \"reason\": \"根拠\"}}]}}";
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProposalsTargetSoul_UseSelectedSnapshot_AndNeverModifyPersona(bool legacyOnly)
+    {
+        string legacy = File.ReadAllText(Path.Combine(_promptDir, "character.md"));
+        if (!legacyOnly) { File.WriteAllText(Path.Combine(_promptDir, "soul.md"), "canonical personality"); }
+        var filesBefore = Directory.GetFiles(_promptDir).ToDictionary(p => p, File.ReadAllBytes);
+        var package = PersonaPackage.Load(_promptDir, "reflect_system.md", _ => { });
+        var client = new FakeChatClient(Json("よく笑う"));
+        var generator = new ReflectionGenerator(new Persona(client, package, "reflect_system.md"),
+            new ModerationFilter(BannedWords), new SharedMemory(_memoryPath), package.SoulPrompt);
+
+        var result = await generator.GenerateAsync(Now);
+
+        Assert.NotNull(result);
+        string context = client.LastMessages![0].Content;
+        Assert.Contains("soul.md", context);
+        Assert.Contains(legacyOnly ? legacy : "canonical personality", context);
+        if (!legacyOnly) { Assert.DoesNotContain(legacy, context); }
+        string markdown = ReflectionMessages.RenderMarkdown(result!, package.Manifest.Name, Now);
+        Assert.Contains("手で soul.md に反映", markdown);
+        Assert.Contains("soul.md を書き換えません", markdown);
+        Assert.Equal(filesBefore.Keys.OrderBy(p => p), Directory.GetFiles(_promptDir)
+            .Where(p => p != _memoryPath + ".lock" && p != Path.ChangeExtension(_memoryPath, ".sqlite3")).OrderBy(p => p));
+        foreach (var (path, bytes) in filesBefore) { Assert.Equal(bytes, File.ReadAllBytes(path)); }
+    }
+
+    [Fact]
+    public async Task TopicRecallReachesGeneratorWithoutViewerOrPrivateHistory()
+    {
+        var client = new FakeChatClient(Json("よく笑う"));
+        var package = PersonaPackage.Load(_promptDir);
+        var persona = new Persona(client, package, "reflect_system.md");
+        var memory = new SharedMemory(_memoryPath, policy: new MemoryPolicy { ViewerMemoryEnabled = true, ViewerNotice = "yes", ViewerDeletionInstructions = "ask" });
+        var store = memory.Store;
+        void Add(string summary, MemoryAudience audience, ViewerIdentity? viewer = null)
+        {
+            var r = store.AddCandidate(summary, "s", "e", audience, viewer);
+            store.Review(r.Id, r.Revision, r.Summary, audience, r.Certainty, true);
+        }
+        Add("nebula telescope milestone", MemoryAudience.Reflect);
+        Add("nebula private operator", MemoryAudience.Operator);
+        Add("nebula secret viewer", MemoryAudience.Live, new("twitch", "12345"));
+        memory.AddStreamNote("tomatoes gardening harvest");
+        var generator = new ReflectionGenerator(persona, new ModerationFilter(BannedWords), memory, package.SoulPrompt, topic: "nebula");
+        Assert.NotNull(await generator.GenerateAsync(Now));
+        string context = client.LastMessages![0].Content;
+        Assert.Contains("telescope milestone", context);
+        Assert.DoesNotContain("private operator", context);
+        Assert.DoesNotContain("secret viewer", context);
+        Assert.DoesNotContain("tomatoes", context);
+    }
+
     [Fact]
     public async Task GenerateAsync_ReturnsResult_OnFirstSuccess()
     {

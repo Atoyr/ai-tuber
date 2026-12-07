@@ -17,9 +17,10 @@ public class ReflectionGenerator
     private readonly string _characterPrompt;
     private readonly int _maxTokens;
     private readonly int _maxAttempts;
+    private readonly string? _topic;
 
     public ReflectionGenerator(Persona persona, ModerationFilter filter, SharedMemory memory,
-                               string characterPrompt, int maxTokens = 1000, int maxAttempts = 3)
+                               string characterPrompt, int maxTokens = 1000, int maxAttempts = 3, string? topic = null)
     {
         _persona = persona ?? throw new ArgumentNullException(nameof(persona));
         _filter = filter ?? throw new ArgumentNullException(nameof(filter));
@@ -27,6 +28,7 @@ public class ReflectionGenerator
         _characterPrompt = characterPrompt ?? throw new ArgumentNullException(nameof(characterPrompt));
         _maxTokens = maxTokens;
         _maxAttempts = maxAttempts;
+        _topic = topic;
     }
 
     /// <summary>生成に成功した振り返り結果、または全試行が失敗した場合は null</summary>
@@ -34,10 +36,11 @@ public class ReflectionGenerator
     {
         for (int attempt = 0; attempt < _maxAttempts; attempt++)
         {
-            MemoryData memory = _memory.Load();
+            var context = _memory.ForTopic(MemoryAudience.Reflect, _topic);
+            MemoryData memory = context.History;
             var messages = new List<ChatMessage>
             {
-                new("user", ReflectionMessages.BuildContext(memory, _characterPrompt, now)),
+                new("user", ReflectionMessages.BuildContext(memory, _characterPrompt, now) + context.ReferencePrompt),
             };
 
             string raw = await _persona.GenerateAsync(messages, _maxTokens, ct);
@@ -50,13 +53,14 @@ public class ReflectionGenerator
                 continue;
             }
 
-            // 提案は character.md に反映されうるので、共通の禁止ワードフィルタを通す
-            string? banned = ReflectionMessages.AllTexts(result)
-                .Select(_filter.FindBannedWord)
-                .FirstOrDefault(w => w is not null);
-            if (banned is not null)
+            // 提案は soul.md に反映されうるので、共通の出力審査 (禁止ワード・個人情報・長さ) を通す
+            string? rejected = ReflectionMessages.AllTexts(result)
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => _filter.Check(t, ModerationPurpose.Reflect))
+                .FirstOrDefault(r => !r.Allowed)?.Reason;
+            if (rejected is not null)
             {
-                Console.WriteLine($"[retry] 禁止ワードを含む提案: {banned}");
+                Console.WriteLine($"[retry] 審査に通らない提案 ({rejected})");
                 continue;
             }
 

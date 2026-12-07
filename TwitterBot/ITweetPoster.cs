@@ -45,12 +45,27 @@ public sealed class XTweetPoster : ITweetPoster
 
     public async Task PostAsync(string text, CancellationToken ct = default)
     {
+        // 送信前の中止は「送っていない」= 失敗確定
+        if (ct.IsCancellationRequested)
+        {
+            throw new PublishRejectedException("送信前に中止しました");
+        }
+        // タイムアウト・通信断 (HttpRequestException / TaskCanceledException) はそのまま伝播 = 成否不明
         var response = await _client.PostTweetAsync(text);
         if (!response.IsSuccess)
         {
-            throw new InvalidOperationException(
-                $"ツイート投稿に失敗しました: {response.ErrorTitle} - {response.ErrorMessage}");
+            string message = $"ツイート投稿に失敗しました ({response.StatusCode}): {response.ErrorTitle} - {response.ErrorMessage}";
+            throw ClassifyFailure(response.StatusCode, message);
         }
         Console.WriteLine($"[投稿完了] {text}");
     }
+
+    /// <summary>
+    /// X API のエラー応答を分類する。4xx (認証・権限・重複・レート制限など) は相手が明示的に拒否した = 投稿されていない。
+    /// 5xx は相手側で処理されたかどうか分からないため成否不明 (自動再送しない)。
+    /// </summary>
+    public static Exception ClassifyFailure(int statusCode, string message)
+        => statusCode is >= 400 and < 500
+            ? new PublishRejectedException(message)
+            : new InvalidOperationException(message);
 }

@@ -128,4 +128,13 @@ public class SettingsMergerTests
 
         Assert.Equal(5, effective.SpeakerId); // その上に studio.json が勝つ
     }
+
+    [Fact]
+    public void UIでプロバイダだけ変えると選択先の既定モデルになる()
+    {
+        var config = new AppConfig { LlmProvider = "claude", GeminiModel = "gemini-custom" };
+        var effective = SettingsMerger.Merge(config, new StudioSettingsData { LlmProvider = "gemini" });
+        Assert.Equal("gemini", effective.LlmProvider);
+        Assert.Equal("gemini-custom", effective.LlmModel);
+    }
 }

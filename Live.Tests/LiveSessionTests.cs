@@ -185,9 +185,12 @@ public class LiveSessionTests : IDisposable
         await run.WaitAsync(Timeout);
 
         Assert.Equal("今日はあいさつをした配信でした。", summary);
-        var saved = memory.Load();
-        Assert.Single(saved.StreamNotes);
-        Assert.Equal("今日はあいさつをした配信でした。", saved.StreamNotes[0].Summary);
+        Assert.Empty(memory.Load().StreamNotes); // Generated summary requires operator review.
+        var candidate = Assert.Single(memory.Store.ReviewList());
+        Assert.Equal(MemoryStatus.Pending, candidate.Status);
+        Assert.Equal("今日はあいさつをした配信でした。", candidate.Summary);
+        Assert.NotEqual("unknown", candidate.SourceSession);
+        Assert.Equal("played-summary", candidate.SourceEvent);
     }
 
     [Fact]
@@ -274,9 +277,13 @@ public class LiveSessionTests : IDisposable
 
     // --- フェイク ---
 
-    private sealed class FakeChatClient : IChatClient
+    internal sealed class FakeChatClient : IChatClient
     {
         public Func<IReadOnlyList<ChatMessage>, string[]>? StreamFactory { get; set; }
+        /// <summary>指定するとトークン列の代わりに使う (途中例外・無応答の再現用)。</summary>
+        public Func<IReadOnlyList<ChatMessage>, CancellationToken, IAsyncEnumerable<string>>? StreamOverride { get; set; }
+        /// <summary>指定すると GenerateAsync の代わりに使う (無応答の再現用)。</summary>
+        public Func<CancellationToken, Task<string>>? GenerateOverride { get; set; }
         public string GenerateResult { get; set; } = "";
         public List<ChatMessage[]> StreamCalls { get; } = new();
         public List<ChatMessage[]> GenerateCalls { get; } = new();
@@ -285,7 +292,7 @@ public class LiveSessionTests : IDisposable
                                           int maxTokens = 300, CancellationToken ct = default)
         {
             lock (GenerateCalls) { GenerateCalls.Add(messages.ToArray()); }
-            return Task.FromResult(GenerateResult);
+            return GenerateOverride?.Invoke(ct) ?? Task.FromResult(GenerateResult);
         }
 
         public async IAsyncEnumerable<string> GenerateStreamAsync(string system, IReadOnlyList<ChatMessage> messages,
@@ -293,6 +300,14 @@ public class LiveSessionTests : IDisposable
                                                                   [EnumeratorCancellation] CancellationToken ct = default)
         {
             lock (StreamCalls) { StreamCalls.Add(messages.ToArray()); }
+            if (StreamOverride is not null)
+            {
+                await foreach (string t in StreamOverride(messages, ct).WithCancellation(ct))
+                {
+                    yield return t;
+                }
+                yield break;
+            }
             string[] tokens = StreamFactory?.Invoke(messages) ?? Array.Empty<string>();
             foreach (string token in tokens)
             {
@@ -311,7 +326,7 @@ public class LiveSessionTests : IDisposable
         public Task<IEnumerable<string>> GetModelsAsync() => Task.FromResult<IEnumerable<string>>(Array.Empty<string>());
     }
 
-    private sealed class FakeSynthesizer : ISynthesizer
+    internal sealed class FakeSynthesizer : ISynthesizer
     {
         public ConcurrentQueue<SpeechSegment> Segments { get; } = new();
 
@@ -322,7 +337,7 @@ public class LiveSessionTests : IDisposable
         }
     }
 
-    private sealed class FakeAudioSink : IAudioSink
+    internal sealed class FakeAudioSink : IAudioSink
     {
         public ConcurrentQueue<byte[]> Played { get; } = new();
 

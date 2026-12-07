@@ -109,7 +109,7 @@ public class ReflectionMessagesTests
         string md = ReflectionMessages.RenderMarkdown(result, "サンプル", Now);
 
         Assert.Contains("# 人格提案 (2026-07-15 12:00) — サンプル", md);
-        Assert.Contains("character.md を書き換えません", md);
+        Assert.Contains("soul.md を書き換えません", md);
         Assert.Contains("- 常連が多い", md);
         Assert.Contains("### 性格の核", md);
         Assert.Contains("常連に名前で反応する", md);

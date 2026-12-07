@@ -15,6 +15,11 @@ using Medoz.Voicevox;
 //   dotnet run --project Live -- --console --device "VoiceMeeter"  # デバイス指定
 //   dotnet run --project Live -- --console --select-device         # 起動時に対話で選ぶ
 //   dotnet run --project Live -- --console --no-stream             # 旧経路 (一括生成) で発話する
+//   dotnet run --project Live -- --console --low-latency           # 低遅延発話 (文ごとに即発話・撤回不可)
+//   dotnet run --project Live -- --console --record                # 評価用の記録を data/<slug>/sessions/ に保存 (SESSION_RECORD=1 と同じ)
+//
+// 発話は既定で「応答全体を審査してから発話」(安全優先)。--low-latency / LIVE_LOW_LATENCY_SPEECH=1 で
+// 文単位の即発話になるが、既に流れた音声は撤回できず、文をまたぐ違反は検出できない。
 
 // --list-devices は他の設定検証より前に処理する (環境変数なしでも動くようにする)
 if (args.Contains("--list-devices"))
@@ -37,6 +42,10 @@ var config = AppConfig.LoadFromEnvironment();
 if (noStream)
 {
     config = config with { UseStreaming = false };
+}
+if (args.Contains("--low-latency"))
+{
+    config = config with { LowLatencySpeech = true };
 }
 
 // --provider <claude|gemini|openai> で環境変数 LLM_PROVIDER を上書きできる
@@ -133,27 +142,39 @@ if (string.IsNullOrEmpty(config.LlmApiKey))
 }
 
 // ペルソナパッケージ (人格・声・追加禁止ワード) をロードする。不足があればここで fail fast
-PersonaPackage personaPackage;
+ActivityRuntime runtime;
 try
 {
-    personaPackage = PersonaPackage.Load(config.PersonaDir, "live_system.md");
+    runtime = ActivityRuntime.Load(config, "live_system.md");
 }
 catch (PersonaLoadException ex)
 {
     Console.WriteLine(ex.Message);
     return 1;
 }
-config = config.ApplyPersona(personaPackage.Manifest);
+config = runtime.Config;
+var personaPackage = runtime.Package;
 Console.WriteLine($"ペルソナ: {personaPackage.Manifest.Name} ({config.PersonaDir})");
 
 // キャラの表示名は persona.json の name (環境変数 CHARACTER_NAME で上書き可)
 string displayName = Environment.GetEnvironmentVariable("CHARACTER_NAME") is { Length: > 0 } name ? name : personaPackage.Manifest.Name;
 
-IChatClient chatClient = LLMClientFactory.CreateChatClient(config.LlmProvider, config.LlmApiKey, config.LlmModel);
+IChatClient chatClient = runtime.CreateChatClient();
+// 運用者が設定した単価・上限 (LLM_PRICE_* / LLM_BUDGET_*) があれば推定料金と上限アラート (通知のみ。docs/llm-budget.md)
+LlmBudgetSettings llmBudget;
+try { llmBudget = LlmBudgetSettings.FromEnvironment(config.LlmProvider, config.LlmModel); }
+catch (ArgumentException ex)
+{
+    Console.Error.WriteLine($"LLM の単価・予算設定が不正です: {ex.Message}");
+    return 1;
+}
+using var llmUsage = LlmUsageMeter.Attach(chatClient, llmBudget);
+llmUsage.BudgetAlert += alert => Console.Error.WriteLine(alert.Describe());
 Console.WriteLine($"LLM: {config.LlmProvider} ({config.LlmModel})");
-var persona = new Persona(chatClient, personaPackage, "live_system.md");
-var filter = new ModerationFilter(config.BannedWords);
-var memory = new SharedMemory(config.MemoryPathFor(personaPackage.Manifest.Slug), config.RecentTweetsKeep);
+var persona = runtime.CreatePersona(chatClient);
+var filter = runtime.CreateFilter();
+var memory = runtime.CreateMemory();
+await using var memoryMaintenance = new MemoryMaintenance(() => memory.Store);
 var voicevox = new VoicevoxClient(config.VoicevoxUrl);
 
 string? resolvedDeviceName = ResolveOutputDevice(config.OutputDeviceName, selectDevice);
@@ -161,11 +182,20 @@ if (resolvedDeviceName is null)
 {
     return 1;
 }
+// 音声出力は GameCommentary / Studio と同時に使わない (発話が重なるため)。プロセス間ロックで排他する
+using var speechLock = SpeechResourceLock.TryAcquire(SpeechResourceLock.DefaultPath(config.DataDir), "Live CLI", out _);
+if (speechLock is null)
+{
+    Console.WriteLine("別のプロセス (Studio / GameCommentary / 別の Live) が音声出力を使用中です。そちらを停止してから起動してください。");
+    return 1;
+}
 using var audioPlayer = new AudioPlayer(resolvedDeviceName);
 Console.WriteLine($"出力デバイス: {audioPlayer.DeviceName}");
 
 // Phase H: 文単位ストリーミング + 2キューTTS + 感情タグ + コメント選択
-Console.WriteLine(config.UseStreaming ? "発話: ストリーミング (文単位・2キューTTS)" : "発話: 一括生成 (--no-stream)");
+Console.WriteLine(!config.UseStreaming ? "発話: 一括生成 (--no-stream)"
+    : config.LowLatencySpeech ? "発話: 低遅延 (文単位で即発話。⚠ 流れた音声は撤回できません)"
+    : "発話: 安全優先 (応答全体を審査してから文単位・2キューTTSで発話)");
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -191,7 +221,34 @@ var options = new LiveSessionOptions
 };
 await using var session = new LiveSession(
     options, commentSource, persona, filter, memory, voicevox, audioPlayer,
-    config.HistoryTurns, config.UseStreaming);
+    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech);
+
+// 評価用の観測 (TODO.md 第5段階)。記録ファイルは --record / SESSION_RECORD=1 のときだけ保存する。
+// 視聴者の名前・本文は記録しない。終了時に観測値の要約を表示し、Evaluate で評価記録の下書きを作れる
+var observationHeader = Medoz.Live.Evaluation.SessionObservation.CreateHeader(
+    "live", "cli", personaPackage, config, config.LlmModel,
+    config.LowLatencySpeech ? "lowLatency" : "safe",
+    twitchMode ? "twitch" : youtubeMode ? "youtube" : "console",
+    new Dictionary<string, string>
+    {
+        ["commentBatchSec"] = config.CommentBatchSec.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ["freetalkAfterSec"] = config.FreetalkAfterSec.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ["historyTurns"] = config.HistoryTurns.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ["streaming"] = config.UseStreaming ? "true" : "false",
+    },
+    "live_system.md");
+bool record = args.Contains("--record") || Medoz.Live.Evaluation.SessionObservation.RecordingEnabledFromEnvironment();
+using var observation = new Medoz.Live.Evaluation.SessionObservation(observationHeader,
+    record ? Medoz.Live.Evaluation.SessionObservation.DefaultRecordPath(config.DataDir, observationHeader) : null);
+if (observation.RecordError is { } recordError)
+{
+    Console.WriteLine($"[warn] 評価用の記録を開始できませんでした (配信は続行): {recordError}");
+}
+else if (observation.RecordPath is { } recordPath)
+{
+    Console.WriteLine($"評価用の記録: {recordPath} (視聴者の名前・本文は記録しません)");
+}
+session.EventRaised += observation.Observe;
 
 session.EventRaised += liveEvent =>
 {
@@ -207,7 +264,10 @@ session.EventRaised += liveEvent =>
             Console.WriteLine($"[skip] {skipped.Reason}");
             break;
         case StreamNoteSaved note:
-            Console.WriteLine($"配信メモ保存: {note.Summary}");
+            Console.WriteLine($"配信メモ候補を保存 (承認待ち): {note.Summary}");
+            break;
+        case SessionNotice notice:
+            Console.WriteLine($"[{notice.Level}] {notice.Message}");
             break;
         case SessionStateChanged { State: SessionState.Stopped or SessionState.Faulted }:
             Console.WriteLine("配信ループ終了");
@@ -216,6 +276,17 @@ session.EventRaised += liveEvent =>
 };
 
 await session.RunAsync(cts.Token);
+
+Console.WriteLine(FormatLlmUsage(llmUsage.Snapshot()));
+
+var observed = observation.Metrics();
+Console.WriteLine($"観測値: 初回発話 {observed.FirstSpeechSec?.ToString("0.0") ?? "-"}秒 / 応答 (選択→発話終了) 中央 {observed.ResponseLatency.P50?.ToString("0.0") ?? "-"}秒" +
+                  $" / 最長沈黙 {observed.LongestSilenceSec?.ToString("0.0") ?? "-"}秒 / 繰り返し候補 {observed.Repetitions.Count} / 審査不許可 {observed.ModerationRejects}" +
+                  $" / 期限切れ {observed.Timeouts} / 失敗 {observed.Failures}");
+if (observation.RecordPath is not null && observation.RecordError is null)
+{
+    Console.WriteLine($"評価記録の下書き: dotnet run --project Evaluate -- --report \"{observation.RecordPath}\"");
+}
 
 return 0;
 
@@ -269,3 +340,10 @@ static string? ResolveOutputDevice(string configuredFragment, bool forceSelect)
     }
     return names[number - 1];
 }
+
+// トークン使用量の表示 (料金は運用者が単価を設定したときだけ推定)
+static string FormatLlmUsage(LlmUsageTotals usage) => !usage.Supported
+    ? "トークン使用量: 不明 (使用量を通知しないクライアント)"
+    : $"トークン使用量 (プロバイダ報告値): 入力 {usage.InputTokens} (キャッシュ {usage.CachedInputTokens}) / 出力 {usage.OutputTokens}" +
+      $" / 応答 {usage.Responses}件 (使用量なし {usage.ResponsesWithoutUsage}件 / 途中終了 {usage.IncompleteStreams}件)" +
+      (usage.Cost is { } cost && cost.Describe() is { Length: > 0 } costText ? $" / {costText}" : "");

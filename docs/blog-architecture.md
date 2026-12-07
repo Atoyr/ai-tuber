@@ -103,7 +103,7 @@ TwitterBot と同じ構造で作る。プロジェクト `BlogBot/`(名前空間
 
 ```
 コンテキスト組立(日時・直近の配信メモ・直近ツイート・直近ブログ記事タイトル)
-  → Persona(character.md + blog_system.md) で生成
+  → Persona(soul.md + blog_system.md) で生成
   → JSONパース {"title","slug","description","kind","tags","body"}
   → 検証(下表)。失敗したら再生成(最大3回)、全滅ならスキップ
   → frontmatter + 本文の markdown を組み立て
@@ -148,7 +148,7 @@ public interface IBlogPublisher
 
 ### プロンプト
 
-`prompts/blog_system.md` を新規追加(人格は従来どおり `character.md` を結合)。
+`prompts/blog_system.md` を新規追加(人格は従来どおり `soul.md` を結合)。
 指示内容: 生活感の出し方は tweet_system.md と同方針、本文は 400〜800字目安で
 「今日あったこと」を1テーマ掘り下げる、見出し(##)は0〜2個、実在の固有名詞はぼかす、
 直近ツイート・配信メモと矛盾させない、JSONのみ出力。

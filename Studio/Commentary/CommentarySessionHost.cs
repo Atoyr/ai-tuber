@@ -1,7 +1,11 @@
 using Medoz.AiTuber.Core;
 using Medoz.GameCommentary;
+using Medoz.Live;
+using Medoz.Live.Evaluation;
+using Medoz.Studio.Observability;
 using Medoz.MultiLLMClient;
 using Medoz.Studio.LiveHosting;
+using Medoz.Studio.Sessions;
 using Medoz.Studio.Settings;
 using Medoz.Voicevox;
 
@@ -33,22 +37,56 @@ public sealed record CommentaryStatus(string State, string? Window, DateTimeOffs
 /// </summary>
 public sealed class CommentarySessionHost : IAsyncDisposable
 {
+    /// <summary>停止を待つ上限。超えたら資源を強制解放して Faulted にする。</summary>
+    public static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(30);
+
     private readonly StudioSettingsStore _settings;
     private readonly Action<CommentaryEvent> _onEvent;
+    private readonly SessionCoordinator _coordinator;
     private readonly object _lock = new();
+    private volatile LlmUsageMeter? _usage;
+    private volatile SessionObservation? _observation;
+    private CommentaryObservationAdapter? _observer;
+
+    /// <summary>直近 (実行中または最後) の実況セッションの観測 (再生開始までの遅延・沈黙・結果)。</summary>
+    public SessionObservation? Observation => _observation;
+
+    /// <summary>直近 (実行中または最後) のセッションのトークン使用量 (プロバイダ報告値)。未開始なら null。</summary>
+    public LlmUsageTotals? LlmUsage => _usage?.Snapshot();
+
+    private void AttachUsage(IChatClient client, string provider, string model, Action<string> notify)
+    {
+        // 運用者が設定した単価・上限 (LLM_PRICE_* / LLM_BUDGET_*) があれば推定料金と上限アラートを付ける。
+        // アラートはログに出すだけで、配信・実況は止めない (docs/llm-budget.md)。設定誤りは開始時エラー。
+        LlmBudgetSettings budget;
+        try { budget = LlmBudgetSettings.FromEnvironment(provider, model); }
+        catch (ArgumentException ex) { throw new LiveSessionHostException(400, $"LLM の単価・予算設定が不正です: {ex.Message}"); }
+        var meter = LlmUsageMeter.Attach(client, budget);
+        meter.BudgetAlert += alert => notify(alert.Describe());
+        var previous = Interlocked.Exchange(ref _usage, meter);
+        previous?.Dispose();
+    }
+
+    private SessionLease? _lease;
+    private Task<CommentaryStatus>? _stopTask;
 
     private CancellationTokenSource? _cts;
     private Task? _runTask;
-    private VoicevoxSpeaker? _speaker;
+    private ISpeaker? _speaker;
+    private readonly SessionDependencies _dependencies;
     private IWindowCapture? _capture;
     private string? _window;
     private DateTimeOffset? _startedAt;
     private bool _faulted;
 
-    public CommentarySessionHost(StudioSettingsStore settings, Action<CommentaryEvent> onEvent)
+    public CommentarySessionHost(StudioSettingsStore settings, Action<CommentaryEvent> onEvent,
+                                 SessionCoordinator coordinator,
+                                 SessionDependencies? dependencies = null)
     {
+        _dependencies = dependencies ?? new SessionDependencies();
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _onEvent = onEvent ?? throw new ArgumentNullException(nameof(onEvent));
+        _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
     }
 
     /// <summary>現在の実況セッション状態。</summary>
@@ -56,7 +94,10 @@ public sealed class CommentarySessionHost : IAsyncDisposable
     {
         lock (_lock)
         {
-            string state = _runTask is not null ? "Running" : (_faulted ? "Faulted" : "Stopped");
+            // ループが致命エラーで終わった後は (stop されるまで) Faulted と表示する
+            string state = _stopTask is not null ? "Stopping"
+                : _runTask is not null ? (_faulted || _runTask.IsCompleted ? "Faulted" : "Running")
+                : (_faulted ? "Faulted" : "Stopped");
             return new CommentaryStatus(state, _window, _startedAt);
         }
     }
@@ -73,14 +114,37 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             if (_runTask is not null)
             {
                 throw new LiveSessionHostException(409,
-                    $"ゲーム実況は既に実行中です (対象: {_window})。先に停止してください。");
+                    $"ゲーム実況は既に {Status().State} です (対象: {_window})。先に停止してください。");
             }
 
+            // 発話資源のリースを原子的に取る (配信セッション・他プロセスと排他)。失敗時は必ず解放する
+            SessionLease lease = _coordinator.Acquire("commentary");
+            try
+            {
+                return StartLocked(windowTitle, game, lease);
+            }
+            catch (LiveSessionHostException)
+            {
+                lease.Dispose();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lease.Dispose();
+                throw new LiveSessionHostException(400, $"ゲーム実況を開始できませんでした: {ex.Message}");
+            }
+        }
+    }
+
+    // _lock 保持中に呼ぶ。失敗時に自分で作った資源は解放してから例外を投げる (リースは呼び出し側が解放)
+    private CommentaryStatus StartLocked(string? windowTitle, string? game, SessionLease lease)
+    {
+        {
+
             // --- 実効設定の解決 (デフォルト < persona.json < 環境変数 < studio.json。Live と同じ) ---
-            var config = AppConfig.LoadFromEnvironment();
+            var config = _dependencies.LoadConfig();
             var studio = _settings.Current();
-            var preMerge = SettingsMerger.Merge(config, studio);
-            config = config with { PersonaDir = preMerge.PersonaDir, LlmProvider = preMerge.LlmProvider };
+            config = config with { LlmProvider = studio.LlmProvider ?? config.LlmProvider };
 
             if (!new[] { "claude", "gemini", "openai" }.Contains(config.LlmProvider.ToLowerInvariant()))
             {
@@ -102,21 +166,13 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             }
 
             // --- ペルソナ (実況モードは game_system.md。不足ファイル名を含むメッセージをそのまま返す) ---
-            PersonaPackage personaPackage;
-            try
-            {
-                personaPackage = PersonaPackage.Load(config.PersonaDir, "game_system.md");
-            }
-            catch (PersonaLoadException ex)
-            {
-                throw new LiveSessionHostException(400, ex.Message);
-            }
-            config = config.ApplyPersona(personaPackage.Manifest);
-            var effective = SettingsMerger.Merge(config, studio);
-
-            // --- LLM / ゲーム知識 (キャプチャ生成より前に検証し、失敗時にキャプチャを残さない) ---
-            IChatClient chatClient = LLMClientFactory.CreateChatClient(
-                config.LlmProvider, config.LlmApiKey, effective.LlmModel);
+            var resolved = StudioActivityRuntime.Load(config, studio, "game_system.md",
+                warning => Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn", warning)));
+            var runtime = resolved.Runtime;
+            config = runtime.Config;
+            var effective = resolved.Effective;
+            var chatClient = _dependencies.CreateChatClient(runtime, effective.LlmModel);
+            AttachUsage(chatClient, config.LlmProvider, effective.LlmModel, text => Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn", text)));
 
             // ゲーム知識: リクエスト → 環境変数 GAME_KNOWLEDGE の順 (CLI の --game と同じ解決順)
             string? knowledge = !string.IsNullOrWhiteSpace(game) ? game.Trim()
@@ -124,65 +180,69 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             Persona persona;
             try
             {
-                persona = new Persona(chatClient, personaPackage, "game_system.md", knowledge);
+                persona = runtime.CreatePersona(chatClient, knowledge);
             }
             catch (PersonaLoadException ex)
             {
                 throw new LiveSessionHostException(400, ex.Message);
             }
 
-            // --- 対象ウィンドウ (見つからなければ可視ウィンドウ一覧付き例外をそのまま返す) ---
-            // 方式は CAPTURE_METHOD (既定 wgc)。wgc は管理者権限で動くゲームも撮れる
-            IWindowCapture capture;
+            IWindowCapture? capture = null;
+            ISpeaker? speaker = null;
             try
             {
-                capture = WindowCaptureFactory.Create(config.CaptureMethod, window, config.MaxImageWidth);
+                capture = _dependencies.CreateCapture(config, window);
+                var filter = runtime.CreateFilter();
+                speaker = _dependencies.CreateSpeaker(config, effective.OutputDevice, effective.SpeakerId);
+
+                // 観測 (統合セッションと同じ記録形式。ファイル保存は SESSION_RECORD=1 のときだけ)
+                var observation = StudioObservation.Create("commentary", runtime, effective, "commentary", "screen",
+                    e => { if (e is SessionNotice n) Emit(new CommentaryLogMessage(n.At, n.Level, n.Message)); },
+                    "game_system.md");
+                var observer = new CommentaryObservationAdapter(observation);
+                if (speaker is not IPlaybackAwareSpeaker)
+                {
+                    Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn",
+                        "発話先が再生開始を通知しないため、再生開始までの遅延は計測できません (結果は unobserved と記録)"));
+                }
+
+                var loop = new CommentaryLoop(
+                    capture, persona, filter, speaker,
+                    config.CommentaryHistoryLimit, runtime.Package.Manifest.Name,
+                    log: message => Emit(new CommentaryLogMessage(
+                        DateTimeOffset.Now,
+                        message.StartsWith("[error]", StringComparison.Ordinal) ? "error" : "info",
+                        message)),
+                    maxTokens: config.CommentaryMaxTokens,
+                    // 発話テキストは SSE へ (発話開始時点で会話ログに出る)。既定の Console.WriteLine のままだと
+                    // Studio のコンソールをクリックしてテキスト選択に入った瞬間ループが凍結し発話が止まる
+                    onSpeaking: text => Emit(new CommentarySpoken(DateTimeOffset.Now, text)),
+                    observer: observer);
+
+                var cts = new CancellationTokenSource();
+                _lease = lease;
+                _cts = cts;
+                _speaker = speaker;
+                _capture = capture;
+                _window = capture.TargetTitle;
+                _startedAt = DateTimeOffset.Now;
+                _faulted = false;
+                var previousObservation = _observation;
+                _observation = observation;
+                _observer = observer;
+                previousObservation?.Dispose();
+                observer.State(SessionState.Running);
+                _runTask = Task.Run(() => RunLoopAsync(loop, config, cts.Token));
+
+                Emit(new CommentaryStateChanged(DateTimeOffset.Now, "Running"));
+                return new CommentaryStatus("Running", _window, _startedAt);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+            catch
             {
-                throw new LiveSessionHostException(400, ex.Message);
+                try { (speaker as IDisposable)?.Dispose(); }
+                finally { (capture as IDisposable)?.Dispose(); }
+                throw;
             }
-
-            // --- フィルタ / VOICEVOX / 出力デバイス ---
-            var filter = new ModerationFilter(config.BannedWords);
-            var voicevox = new VoicevoxClient(config.VoicevoxUrl);
-
-            AudioPlayer audioPlayer;
-            try
-            {
-                audioPlayer = new AudioPlayer(effective.OutputDevice); // 部分一致。無ければ候補一覧付き例外
-            }
-            catch (InvalidOperationException ex)
-            {
-                throw new LiveSessionHostException(400, ex.Message);
-            }
-
-            var styleMap = new EmotionStyleMap(effective.SpeakerId, config.EmotionStyleIds);
-            var speaker = new VoicevoxSpeaker(voicevox, audioPlayer, effective.SpeakerId, styleMap);
-
-            var loop = new CommentaryLoop(
-                capture, persona, filter, speaker,
-                config.CommentaryHistoryLimit, personaPackage.Manifest.Name,
-                log: message => _onEvent(new CommentaryLogMessage(
-                    DateTimeOffset.Now,
-                    message.StartsWith("[error]", StringComparison.Ordinal) ? "error" : "info",
-                    message)),
-                maxTokens: config.CommentaryMaxTokens,
-                // 発話テキストは SSE へ (発話開始時点で会話ログに出る)。既定の Console.WriteLine のままだと
-                // Studio のコンソールをクリックしてテキスト選択に入った瞬間ループが凍結し発話が止まる
-                onSpeaking: text => _onEvent(new CommentarySpoken(DateTimeOffset.Now, text)));
-
-            var cts = new CancellationTokenSource();
-            _cts = cts;
-            _speaker = speaker;
-            _capture = capture;
-            _window = capture.TargetTitle;
-            _startedAt = DateTimeOffset.Now;
-            _faulted = false;
-            _runTask = Task.Run(() => RunLoopAsync(loop, config, cts.Token));
-
-            _onEvent(new CommentaryStateChanged(DateTimeOffset.Now, "Running"));
-            return new CommentaryStatus("Running", _window, _startedAt);
         }
     }
 
@@ -223,51 +283,98 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             {
                 _faulted = true;
             }
-            _onEvent(new CommentaryLogMessage(DateTimeOffset.Now, "error", $"[error] 実況ループが停止しました: {ex.Message}"));
+            Emit(new CommentaryLogMessage(DateTimeOffset.Now, "error",
+                $"[error] 実況ループが停止しました: {ex.Message} (停止ボタンで資源を解放すると再開始できます)"));
+            Emit(new CommentaryStateChanged(DateTimeOffset.Now, "Faulted"));
+            _observer?.State(SessionState.Faulted);
         }
     }
 
-    /// <summary>実況セッションを停止する (ループ完了と後始末まで待つ)。</summary>
-    public async Task<CommentaryStatus> StopAsync()
+    /// <summary>
+    /// 実況セッションを停止する (ループ完了と後始末まで待つ)。二重 stop は同じ終了処理を待つ。
+    /// 故障 (Faulted) 後も停止でき、停止後は再開始できる。<see cref="StopTimeout"/> を超えたら資源を強制解放する。
+    /// </summary>
+    public Task<CommentaryStatus> StopAsync()
     {
-        CancellationTokenSource? cts;
-        Task? runTask;
-        VoicevoxSpeaker? speaker;
-        IWindowCapture? capture;
         lock (_lock)
         {
+            if (_stopTask is not null)
+            {
+                return _stopTask;
+            }
             if (_runTask is null)
             {
                 throw new LiveSessionHostException(409, "ゲーム実況は開始されていません。");
             }
-            cts = _cts;
-            runTask = _runTask;
-            speaker = _speaker;
-            capture = _capture;
+            var cts = _cts!;
+            var runTask = _runTask;
+            var speaker = _speaker;
+            var capture = _capture;
+            _stopTask = Task.Run(() => StopCoreAsync(cts, runTask, speaker, capture));
+            return _stopTask;
         }
+    }
 
-        cts!.Cancel();
+    private async Task<CommentaryStatus> StopCoreAsync(CancellationTokenSource cts, Task runTask,
+                                                       ISpeaker? speaker, IWindowCapture? capture)
+    {
+        bool timedOut = false;
         try
         {
-            await runTask!; // 致命例外は RunLoopAsync 内で握り済み
+            cts.Cancel();
+            try
+            {
+                await runTask.WaitAsync(StopTimeout); // 致命例外は RunLoopAsync 内で握り済み
+            }
+            catch (TimeoutException)
+            {
+                timedOut = true;
+                Emit(new CommentaryLogMessage(DateTimeOffset.Now, "error",
+                    $"[error] 実況の停止が {StopTimeout.TotalSeconds:0} 秒を超えたため、資源を強制的に解放しました"));
+            }
         }
         finally
         {
-            speaker?.Dispose(); // AudioPlayer もここで破棄される
-            (capture as IDisposable)?.Dispose(); // WGC は D3D デバイスを持つ
+            try
+            {
+                try { (speaker as IDisposable)?.Dispose(); }
+                finally { (capture as IDisposable)?.Dispose(); }
+            }
+            catch (Exception ex)
+            {
+                Emit(new CommentaryLogMessage(DateTimeOffset.Now, "error", $"[error] 後始末に失敗: {ex.Message}"));
+            }
             lock (_lock)
             {
+                _faulted = timedOut || _faulted;
                 _cts = null;
                 _runTask = null;
                 _speaker = null;
                 _capture = null;
                 _window = null;
                 _startedAt = null;
+                _lease?.Dispose();
+                _lease = null;
+                _stopTask = null;
             }
-            cts.Dispose();
-            _onEvent(new CommentaryStateChanged(DateTimeOffset.Now, Status().State));
+            // 観測は停止後も直近の値として残し、記録ファイルだけ閉じる
+            var observer = _observer;
+            _observer = null;
+            if (observer is not null && !_faulted) observer.State(SessionState.Stopped);
+            _observation?.Dispose();
+            if (!timedOut)
+            {
+                cts.Dispose();
+            }
+            Emit(new CommentaryStateChanged(DateTimeOffset.Now, Status().State));
         }
         return Status();
+    }
+
+    private void Emit(CommentaryEvent evt)
+    {
+        try { _onEvent(evt); }
+        catch { /* UI の障害で資源の所有権や停止処理を壊さない。 */ }
     }
 
     public async ValueTask DisposeAsync()

@@ -44,6 +44,32 @@ public class BlogGeneratorTests : IDisposable
            $"\"kind\": \"{kind}\", \"tags\": [\"タグ\"], \"body\": \"{body ?? ValidBody}\"}}";
 
     [Fact]
+    public async Task TopicRecallReachesGeneratorWithoutViewerOrPrivateHistory()
+    {
+        var client = new FakeChatClient(Json("safe title"));
+        var package = PersonaPackage.Load(_promptDir);
+        var persona = new Persona(client, package, "blog_system.md");
+        var memory = new SharedMemory(_memoryPath, policy: new MemoryPolicy { ViewerMemoryEnabled = true, ViewerNotice = "yes", ViewerDeletionInstructions = "ask" });
+        var store = memory.Store;
+        void Add(string summary, MemoryAudience audience, ViewerIdentity? viewer = null)
+        {
+            var r = store.AddCandidate(summary, "s", "e", audience, viewer);
+            store.Review(r.Id, r.Revision, r.Summary, audience, r.Certainty, true);
+        }
+        Add("nebula telescope milestone", MemoryAudience.Blog);
+        Add("nebula private operator", MemoryAudience.Operator);
+        Add("nebula secret viewer", MemoryAudience.Live, new("twitch", "12345"));
+        memory.AddStreamNote("tomatoes gardening harvest");
+        var generator = new BlogGenerator(persona, new ModerationFilter(BannedWords), memory, topic: "nebula");
+        Assert.NotNull(await generator.GenerateAsync(Now));
+        string context = client.LastMessages![0].Content;
+        Assert.Contains("telescope milestone", context);
+        Assert.DoesNotContain("private operator", context);
+        Assert.DoesNotContain("secret viewer", context);
+        Assert.DoesNotContain("tomatoes", context);
+    }
+
+    [Fact]
     public async Task GenerateAsync_ReturnsPost_OnFirstSuccess()
     {
         var client = new FakeChatClient(Json("はじめての記事"));

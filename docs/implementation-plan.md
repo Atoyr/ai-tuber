@@ -122,15 +122,17 @@
 設計: @docs/e2e-test-architecture.md。VB-CABLE → PuruPuruPNGTuber → OBS の最終段を
 人の目・耳の代わりに Claude Code が確認できるようにするローカル専用ツール。外部投稿・配信開始はしない。
 
-- [ ] `StageCheck/` プロジェクト作成(console, `net10.0-windows`, `Medoz.StageCheck`)。`dotnet sln add`。
+- [x] `StageCheck/` プロジェクト作成(console, `net10.0-windows10.0.19041.0`, `Medoz.StageCheck`)。`dotnet sln add`。
       `GameCommentary`(WindowCapture 再利用)と `Voicevox` を参照
-- [ ] `--list-windows` / `--snapshot "<タイトル片>"...` / `--screen` — キャプチャを
-      `artifacts/stagecheck/<timestamp>/` に JPEG 保存。`artifacts/` を .gitignore に追加
-- [ ] `MotionMetrics` — グレースケール縮小フレームの差分計算と合否判定(pure static)+ ユニットテスト
-- [ ] `--lipsync "<タイトル片>" [--text ...]` — 無音Nフレーム → VOICEVOX 発話中Nフレーム →
+- [x] `--list-windows` / `--snapshot "<タイトル片>"...` / `--screen` — キャプチャを
+      `artifacts/stagecheck/<timestamp>/` に JPEG 保存。`artifacts/` は .gitignore 済み
+- [x] `MotionMetrics` — グレースケール縮小フレームの差分計算と合否判定(pure static)+ ユニットテスト
+- [x] `--lipsync "<タイトル片>" [--text ...]` — 無音Nフレーム → VOICEVOX 発話中Nフレーム →
       差分比較で口パク判定。report.json 出力、exit code で合否
-- [ ] `--audio [--device ...]` — NAudio `WasapiLoopbackCapture` で再生デバイスの RMS を測定し、
+- [x] `--audio [--device ...]` — NAudio `WasapiLoopbackCapture` で再生デバイスの RMS を測定し、
       音が実際に CABLE Input へ流れたことを検証。report.json 出力
+- [ ] 実機での実行 (VOICEVOX・VB-CABLE・PuruPuru で `--audio` / `--lipsync` が pass すること、閾値の妥当性)。
+      2026-12-08 時点ではユニットテストと `--help`・接続不可時の exit 2 のみ確認 (docs/stages1-5-continuation.md)
 - 完了条件: Claude Code が「画面表示をテストして」の指示だけで StageCheck を実行し、
   report.json と JPEG を読んで口パク・レイアウトを合否判定できる
 
@@ -189,12 +191,26 @@ Stage 4 は Phase K 完了後(PERSONA_DIR がぽとふリポジトリを指す�
 - 完了条件: `dotnet run --project Studio` → ブラウザから「まとめて起動」→ 配信開始 →
   コメント注入で応答・発話し、会話ログに流れる。設定変更(フリートーク秒数等)が即時反映される
 
+## Phase P: 配信の評価と改善(TODO.md 第5段階)
+
+設計: @docs/evaluation.md。進捗と未確認事項の正本は TODO.md 第5段階。
+
+- [x] `SessionObservation`(Live)で配信・統合セッションのイベントを観測し、`SESSION_RECORD=1` / `--record` のときだけ
+      `data/<slug>/sessions/*.jsonl` に記録(視聴者の名前・本文・ID は記録しない、秘密は伏せ字)
+- [x] `Evaluate/` CLI: `--report`(観測値 + 評価記録の下書き)/ `--check`(レビュー記入漏れ)/ `--compare` / `--suggest-targets` / `--purge`
+- [x] Studio の運用状態パネルと `GET /api/observability`
+- [x] fake の E2E テスト(入力 → 発話 → 停止 → 記録 → 評価記録)と fake 経路の性能確認
+- [ ] 実配信での記録取得・運用者のレビュー・目標値の決定・次回配信との比較(未実施)
+- [x] 実機準備パス (2026-12-08): 任意の記憶 DB 暗号化 (docs/memory-encryption.md)、推定料金・上限アラート (docs/llm-budget.md)、
+      意味レベルの記憶審査 (LLM 補助・任意)、停止中の期限処理のスケジュール生成 (登録しない)、
+      読み取り専用の準備状況確認 `scripts/readiness-probe.ps1` と実機手順 (docs/device-validation.md)。実機・実 API は未実施
+
 ## Phase O: 人格育成(Reflect / 壁打ち)
 
-方針: 人格の核 character.md は自動で書き換えず、AI は提案のみ出す(dry-run 原則)。
+方針: 人格の核 soul.md は自動で書き換えず、AI は提案のみ出す(dry-run 原則)。
 提案は `data/<slug>/persona-proposals/<timestamp>.md` に出力し、人間がレビューして手で反映する。
 
-- [x] `Reflect/` — 記憶(配信メモ・ツイート・ブログ)から character.md への追記提案を生成
+- [x] `Reflect/` — 記憶(配信メモ・ツイート・ブログ)から soul.md への追記提案を生成
       (`dotnet run --project Reflect`、`--print` で保存せず表示)。モード指示は `reflect_system.md`
 - [x] 壁打ちモード `Reflect -- --interview` — AI がインタビュアーとして質問し、開発者が答える対話で
       人格を生成・補正する。`/done` で会話を提案(追記 or 既存記述の置き換え `replaces`)にまとめて保存、
@@ -203,7 +219,7 @@ Stage 4 は Phase K 完了後(PERSONA_DIR がぽとふリポジトリを指す�
       ぽとふリポジトリ(sibling)にも両ファイルを配置(コミットは手動)
 - [x] Claude Code スキル `/persona`(`.claude/skills/persona/SKILL.md`)— Claude Code を
       壁打ち相手にして人格を生成・補正。提案は Reflect と同じ persona-proposals/ 形式で保存し、
-      **ユーザーが提案単位で承認したものだけ** character.md に反映(`/persona 提案` で既存提案のレビューも)
-- [ ] 実機確認: ぽとふで壁打ち → 提案を character.md に手で反映 → 配信で確認、を1周回す
+      **ユーザーが提案単位で承認したものだけ** soul.md に反映(`/persona 提案` で既存提案のレビューも)
+- [ ] 実機確認: ぽとふで壁打ち → 提案を soul.md に手で反映 → 配信で確認、を1周回す
 - 完了条件: 壁打ち1セッションから採用できる粒度の提案 Markdown が出て、
-  character.md の git 履歴が人格の成長ログとして残っていく
+  soul.md の git 履歴が人格の成長ログとして残っていく

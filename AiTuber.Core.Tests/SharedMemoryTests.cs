@@ -52,7 +52,7 @@ public class SharedMemoryTests : IDisposable
     }
 
     [Fact]
-    public void Save_WritesPythonCompatibleJsonKeys_AndUnescapedJapanese()
+    public void Save_UsesSQLiteAndDoesNotCreateOrRewriteLegacyJson()
     {
         var memory = new SharedMemory(_memoryPath);
         memory.Save(new MemoryData
@@ -61,13 +61,10 @@ public class SharedMemoryTests : IDisposable
             RecentTweets = { "ツイート" },
         });
 
-        string json = File.ReadAllText(_memoryPath);
-        Assert.Contains("\"stream_notes\"", json);
-        Assert.Contains("\"recent_tweets\"", json);
-        Assert.Contains("\"date\"", json);
-        Assert.Contains("\"summary\"", json);
-        // ensure_ascii=False 相当: 日本語が \uXXXX にエスケープされない
-        Assert.Contains("要約", json);
+        Assert.False(File.Exists(_memoryPath));
+        Assert.True(File.Exists(memory.Store.DatabasePath));
+        Assert.Equal("要約", memory.Load().StreamNotes.Single().Summary);
+        Assert.Equal("ツイート", memory.Load().RecentTweets.Single());
     }
 
     [Fact]
@@ -110,6 +107,6 @@ public class SharedMemoryTests : IDisposable
 
         memory.Save(new MemoryData());
 
-        Assert.True(File.Exists(_memoryPath));
+        Assert.True(File.Exists(memory.Store.DatabasePath));
     }
 }

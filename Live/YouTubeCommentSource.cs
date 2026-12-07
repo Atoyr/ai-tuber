@@ -14,7 +14,7 @@ namespace Medoz.Live;
 /// クォータ配慮のため liveChatMessages.list が返す pollingIntervalMillis に従って待機し、
 /// nextPageToken を引き継いでポーリングする。
 /// </summary>
-public class YouTubeCommentSource : ICommentSource
+public class YouTubeCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics
 {
     private const string ApiBase = "https://www.googleapis.com/youtube/v3/";
 
@@ -28,7 +28,7 @@ public class YouTubeCommentSource : ICommentSource
     private readonly string _apiKey;
     private readonly HttpClient _http;
 
-    private readonly ConcurrentQueue<Comment> _queue = new();
+    private readonly BoundedCommentQueue _queue = new();
     private Task? _worker;
 
     /// <summary>1ページ分の取得結果</summary>
@@ -52,6 +52,7 @@ public class YouTubeCommentSource : ICommentSource
         _apiKey = apiKey;
         // handler 注入時もラップした HttpClient を自前で破棄する
         _http = handler is null ? new HttpClient() : new HttpClient(handler);
+        _http.Timeout = TimeSpan.FromSeconds(30); // 応答しない API で停止・再試行が遅れないよう期限を設ける
     }
 
     /// <summary>
@@ -209,7 +210,22 @@ public class YouTubeCommentSource : ICommentSource
                 // テキストコメント以外 (スーパーチャットの金額のみ等) は displayMessage が無いのでスキップ
                 if (!string.IsNullOrEmpty(message))
                 {
-                    comments.Add(new Comment(author, message));
+                    comments.Add(new Comment(author, message)
+                    {
+                        // 再試行時の重複排除と鮮度判定のため、メッセージ ID と投稿時刻を保持する
+                        Id = item.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String
+                             && !string.IsNullOrEmpty(idProp.GetString())
+                            ? "youtube:" + idProp.GetString()
+                            : null,
+                        Source = "youtube",
+                        ViewerId = ad.ValueKind == JsonValueKind.Object && ad.TryGetProperty("channelId", out var channelId)
+                                   && channelId.ValueKind == JsonValueKind.String ? channelId.GetString() : null,
+                        SentAt = snippet.TryGetProperty("publishedAt", out var pub) && pub.ValueKind == JsonValueKind.String
+                                 && DateTimeOffset.TryParse(pub.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                                     System.Globalization.DateTimeStyles.AssumeUniversal, out var sentAt)
+                            ? sentAt
+                            : null,
+                    });
                 }
             }
         }
@@ -229,6 +245,7 @@ public class YouTubeCommentSource : ICommentSource
     private async Task PollLoopAsync(string liveChatId, CancellationToken ct)
     {
         string? pageToken = null;
+        bool failing = false;
         bool firstPage = true; // 接続以降の新規コメントのみを流す (初回ページの既存分は捨てる)
 
         while (!ct.IsCancellationRequested)
@@ -246,6 +263,12 @@ public class YouTubeCommentSource : ICommentSource
                 }
                 firstPage = false;
                 pageToken = page.NextPageToken;
+                if (failing)
+                {
+                    failing = false;
+                    RaiseNotice(new CommentSourceNotice("youtube", "info",
+                        "YouTube コメントの取得が復旧しました (同じ位置から再開。重複は ID で除外されます)"));
+                }
 
                 int delayMs = page.PollingIntervalMillis > 0 ? page.PollingIntervalMillis : DefaultPollIntervalMs;
                 await Task.Delay(delayMs, ct);
@@ -258,6 +281,12 @@ public class YouTubeCommentSource : ICommentSource
             {
                 // 一時的な HTTP エラー等ではループを殺さず、ログを出して再試行する
                 Console.WriteLine($"[youtube] コメント取得エラー: {ex.Message} ({RetryDelayMs / 1000}秒後に再試行)");
+                if (!failing)
+                {
+                    failing = true;
+                    RaiseNotice(new CommentSourceNotice("youtube", "warn",
+                        $"YouTube コメントの取得に失敗しました ({ex.GetType().Name})。{RetryDelayMs / 1000}秒ごとに再試行します"));
+                }
                 try
                 {
                     await Task.Delay(RetryDelayMs, ct);
@@ -270,15 +299,19 @@ public class YouTubeCommentSource : ICommentSource
         }
     }
 
-    public IReadOnlyList<Comment> Drain(int max)
+    public IReadOnlyList<Comment> Drain(int max) => _queue.Drain(max);
+
+    /// <summary>取得失敗・復旧の通知 (Studio の配信ログに流す)。</summary>
+    public event Action<CommentSourceNotice>? Notice;
+
+    private void RaiseNotice(CommentSourceNotice notice)
     {
-        var picked = new List<Comment>();
-        while (picked.Count < max && _queue.TryDequeue(out var comment))
-        {
-            picked.Add(comment);
-        }
-        return picked;
+        try { Notice?.Invoke(notice); }
+        catch { /* 通知先の例外でポーリングを止めない */ }
     }
+
+    /// <summary>キュー上限超過・空コメントで破棄した件数。</summary>
+    public long DroppedCount => _queue.DroppedCount;
 
     public void Dispose()
     {

@@ -4,7 +4,7 @@ namespace Medoz.AiTuber.Core;
 
 /// <summary>
 /// キャラクター人格 (Python版 core/persona.py の PersonaClient 相当)。
-/// ペルソナパッケージの character.md (共通人格) + モード別md を結合してシステムプロンプトとし、
+/// ペルソナパッケージの soul.md (共通人格) + モード別md を結合してシステムプロンプトとし、
 /// IChatClient をラップする。配信も Twitter もここを通ることで同じ"魂"から発話が生成される。
 /// </summary>
 public class Persona
@@ -15,7 +15,7 @@ public class Persona
 
     /// <param name="knowledgeName">
     /// knowledge/&lt;name&gt;.md の知識をシステムプロンプト末尾に結合する (ゲーム実況のゲーム知識など)。
-    /// null なら従来どおり character.md + モード別md のみ。
+    /// null なら従来どおり soul.md + モード別md のみ。
     /// </param>
     public Persona(IChatClient client, PersonaPackage package, string modeFile, string? knowledgeName = null)
     {

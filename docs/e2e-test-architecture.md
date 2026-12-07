@@ -3,6 +3,10 @@
 「実際に AITuber として配信できる」状態に到達するための最終テスト計画と、
 その中の**画面表示・音声出力の確認を AI(Claude Code)が実行できる仕組み(StageCheck)**の設計。
 
+> 状態 (2026-12-08): StageCheck は**実装済み** (`StageCheck/`。判定ロジック・引数のユニットテストのみ。**実機では未実行**、[stages1-5-continuation.md](stages1-5-continuation.md))、配信リハーサル Stage 0〜4 は未実施。
+> fake による入力 → 発話 → 停止 → 記録 → 評価記録の E2E テストと、実配信の振り返りの手順は [evaluation.md](evaluation.md) に実装済み。
+> 実装状況の一覧は [status.md](status.md)。
+
 ## 背景と課題
 
 パイプラインの前段(コメント取得 → LLM → フィルタ → VOICEVOX 合成)はユニットテストと
@@ -35,7 +39,7 @@ VOICEVOX → VB-CABLE ("CABLE Input")          ← 音が本当に流れたか(�
 | `--list-windows` | 可視ウィンドウのタイトル一覧を表示(`WindowCapture.GetVisibleWindowTitles` をそのまま公開) |
 | `--snapshot "<タイトル片>" [...]` | 指定ウィンドウ(複数可・部分一致)を1枚ずつキャプチャして保存 |
 | `--screen` | デスクトップ全体をキャプチャ(`PrintWindow` が黒画像になる GPU 系アプリのフォールバック) |
-| `--lipsync "<タイトル片>" [--text "こんにちは"]` | 口パク検証。下記参照 |
+| `--lipsync "<タイトル片>" [--text "こんにちは"] [--region x,y,w,h]` | 口パク検証。下記参照。`--region` は判定を口の周り (画像に対する割合 0〜1) に絞る (2026-12-08 追加。保存フレームは全体、report.json に領域を記録。口の自動検出ではない) |
 | `--audio [--device "CABLE Input"] [--text "..."]` | 音声経路検証。下記参照 |
 
 ### `--lipsync` — 口パクの自動検証

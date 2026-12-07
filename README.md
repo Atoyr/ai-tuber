@@ -6,9 +6,11 @@ Claude API を頭脳とする AITuber(AIバーチャル配信者)を動かすた
 
 ## できること
 
+第4段階では、記憶をローカル SQLite に保存し、Studio の [記憶の確認画面](http://127.0.0.1:5100/memory.html) で候補の確認・修正・承認・削除ができます。配信後の要約は承認待ちとなり、視聴者別記憶は既定無効です。旧 JSON の一度だけの取り込み・保持期間・告知・削除の運用は [記憶ストアの手順](docs/memory-operations.md) を参照してください。
+
 ### 1. AIキャラクターとのおしゃべり(実装済み)
 
-ペルソナパッケージ(後述)の `character.md` に書かれた人格を読み込み、LLM が視聴者コメントに応答します。
+ペルソナパッケージ(後述)の `soul.md` に書かれた人格を読み込み、LLM が視聴者コメントに応答します。
 応答は VOICEVOX で音声合成され、VB-CABLE 経由で PuruPuruPNGTuber に渡ることで
 アバターが口パクします。
 
@@ -241,7 +243,8 @@ dotnet run --project Live -- --console
 | ファイル | 必須 | 役割 |
 |---|---|---|
 | `persona.json` | ○ | マニフェスト(表示名・slug・VOICEVOX 話者ID・感情スタイル・追加禁止ワード) |
-| `character.md` | ○ | 共通人格(名前・口調・性格・禁止事項)= キャラの魂 |
+| `soul.md` | ○ | 人格の正本(名前・口調・性格・価値観・避けたい振る舞い) |
+| `character.md` | 互換 | soul.md がない場合のみ読み込む旧形式 (非推奨) |
 | `live_system.md` | 使うモードのみ | 配信モード専用の指示 |
 | `tweet_system.md` | 〃 | ツイートモード専用の指示 |
 | `game_system.md` | 〃 | ゲーム実況モード専用の指示 |
@@ -249,6 +252,8 @@ dotnet run --project Live -- --console
 | `knowledge/<名前>.md` | 任意 | ゲーム知識(実況で `--game <名前>` / `GAME_KNOWLEDGE` を指定したとき使用) |
 
 - 必須ファイルや起動するモードの md が無い場合は、不足ファイル名を示して起動時にエラーになります
+- schema v1 のまま `soul.md` を優先します。旧 `character.md` のみでも警告付きで動作し、両方ある場合は警告して `soul.md` だけを使います。自動コピー・削除・結合はしません。[移行手順](docs/persona-architecture.md#soulmd-への移行-schema-v1)で内容を確認してください。
+- 感情タグや文字数・JSON 等の出力契約はモード指示に置きます。Reflect は `soul.md` 宛ての提案を別ファイルに出し、人間が手で反映します。
 - 設定の優先順位は「エンジンのデフォルト値 < persona.json < 環境変数」です。
   たとえば話者 ID は persona.json の `voice.speakerId` が使われ、環境変数 `VOICEVOX_SPEAKER_ID` を
   設定した場合のみそちらが優先されます

@@ -2,6 +2,7 @@ using Medoz.Studio.Apps;
 using Medoz.Studio.Commentary;
 using Medoz.Studio.Events;
 using Medoz.Studio.LiveHosting;
+using Medoz.Studio.Unified;
 
 namespace Medoz.Studio;
 
@@ -15,12 +16,14 @@ public sealed class StudioStateNotifier
     private readonly AppLauncher _launcher;
     private readonly LiveSessionHost _liveHost;
     private readonly CommentarySessionHost _commentaryHost;
+    private readonly UnifiedSessionHost? _unifiedHost;
     private readonly object _lock = new();
-    private (string Live, string Voicevox, string Purupuru, string Commentary)? _last;
+    private (string Live, string Voicevox, string Purupuru, string Commentary, string Unified)? _last;
 
     public StudioStateNotifier(EventBroker broker, AppLauncher launcher, LiveSessionHost liveHost,
-                               CommentarySessionHost commentaryHost)
+                               CommentarySessionHost commentaryHost, UnifiedSessionHost? unifiedHost = null)
     {
+        _unifiedHost = unifiedHost;
         _broker = broker;
         _launcher = launcher;
         _liveHost = liveHost;
@@ -34,7 +37,8 @@ public sealed class StudioStateNotifier
             Live: _liveHost.Status().State,
             Voicevox: _launcher.Voicevox.Current().State.ToString(),
             Purupuru: _launcher.Purupuru.Current().State.ToString(),
-            Commentary: _commentaryHost.Status().State);
+            Commentary: _commentaryHost.Status().State,
+            Unified: _unifiedHost?.Status().State ?? "Stopped");
         lock (_lock)
         {
             if (_last == current)
@@ -43,6 +47,6 @@ public sealed class StudioStateNotifier
             }
             _last = current;
         }
-        _broker.Publish(SseEventMapper.State(current.Live, current.Voicevox, current.Purupuru, current.Commentary));
+        _broker.Publish(SseEventMapper.State(current.Live, current.Voicevox, current.Purupuru, current.Commentary, current.Unified));
     }
 }

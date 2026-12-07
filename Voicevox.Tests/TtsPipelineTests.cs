@@ -130,4 +130,95 @@ public class TtsPipelineTests
             await Task.Delay(10);
         }
     }
+
+    [Fact]
+    public async Task ProducerFailureCancelsActivePlaybackAndNeverPlaysBufferedSegments()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var played = new ConcurrentQueue<string>();
+        var sink = new DelegateSink(async (wav, ct) =>
+        {
+            played.Enqueue(Text(wav)); started.TrySetResult(); await Task.Delay(Timeout.Infinite, ct);
+        });
+        async IAsyncEnumerable<SpeechSegment> Faulting()
+        {
+            yield return new("first", 3);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            yield return new("buffered", 3);
+            throw new InvalidOperationException("producer failed");
+        }
+        var pipeline = new TtsPipeline(new DelegateSynth(s => Task.FromResult(Wav(s.Text))), sink);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pipeline.RunAsync(Faulting()).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(["first"], played);
+    }
+
+    [Fact]
+    public async Task NonCooperativeSynthesisCannotBlockCancellationOrPlayItsLateResult()
+    {
+        var late = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var pipeline = new TtsPipeline(new DelegateSynth(_ => late.Task),
+            new DelegateSink((_, _) => { Interlocked.Increment(ref calls); return Task.CompletedTask; }));
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pipeline.RunAsync(Segments("first"), cts.Token).WaitAsync(TimeSpan.FromSeconds(5)));
+        late.SetResult([1]);
+        Assert.Equal(0, calls);
+    }
+
+    // ---- 再生状態の通知 (字幕・表情の同期用) ----
+
+    private sealed class StartAwareSink(Func<int, bool> failBeforeStart) : IPlaybackStartAwareSink
+    {
+        private int _n;
+        public Task PlayAsync(byte[] wav, CancellationToken ct = default) => PlayAsync(wav, () => { }, ct);
+
+        public Task PlayAsync(byte[] wav, Action onStarted, CancellationToken ct = default)
+        {
+            if (failBeforeStart(_n++))
+            {
+                throw new InvalidOperationException("device");
+            }
+            onStarted();
+            return Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_Observer_実際に再生開始した単位だけStartedを通知する()
+    {
+        var log = new ConcurrentQueue<string>();
+        var pipeline = new TtsPipeline(new DelegateSynth(seg => Task.FromResult(Wav(seg.Text))),
+                                       new StartAwareSink(n => n == 1));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            pipeline.RunAsync(Segments("a", "b", "c"), p => log.Enqueue($"{p.Index}:{p.Segment.Text}:{p.Phase}")));
+
+        Assert.Equal(new[] { "0:a:Started", "0:a:Completed", "1:b:Failed" }, log);
+    }
+
+    [Fact]
+    public async Task RunAsync_Observer_キャンセルはCancelledを通知し例外を伝える()
+    {
+        var log = new ConcurrentQueue<string>();
+        using var cts = new CancellationTokenSource();
+        var sink = new DelegateSink(async (_, ct) => { cts.Cancel(); await Task.Delay(Timeout.Infinite, ct); });
+        var pipeline = new TtsPipeline(new DelegateSynth(seg => Task.FromResult(Wav(seg.Text))), sink);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            pipeline.RunAsync(Segments("a", "b"), p => log.Enqueue($"{p.Index}:{p.Phase}"), cts.Token));
+
+        Assert.Equal(new[] { "0:Started", "0:Cancelled" }, log);
+    }
+
+    [Fact]
+    public async Task RunAsync_Observerの例外は再生を止めない()
+    {
+        var played = new ConcurrentQueue<string>();
+        var sink = new DelegateSink((wav, _) => { played.Enqueue(Text(wav)); return Task.CompletedTask; });
+        var pipeline = new TtsPipeline(new DelegateSynth(seg => Task.FromResult(Wav(seg.Text))), sink);
+
+        await pipeline.RunAsync(Segments("a", "b"), _ => throw new Exception("ui"));
+
+        Assert.Equal(new[] { "a", "b" }, played);
+    }
 }

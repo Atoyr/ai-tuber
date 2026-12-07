@@ -30,6 +30,12 @@ public sealed class LiveSessionOptions
     /// </summary>
     public bool Paused { get; set; }
 
+    /// <summary>
+    /// この秒数より前に投稿されたコメントは応答対象にせず破棄する (投稿時刻 <see cref="Comment.SentAt"/> が分かるものだけ。
+    /// Twitch / YouTube は投稿時刻を持つ、手入力・コンソールは持たないため期限なし)。0 以下で無効。既定 90 (統合セッションと同じ)。
+    /// </summary>
+    public double CommentMaxAgeSec { get; set; } = 90;
+
     /// <summary>コメントバッチ間隔を <see cref="TimeSpan"/> にしたもの (待機に使う)。</summary>
     public TimeSpan CommentBatchInterval => TimeSpan.FromSeconds(CommentBatchSec);
 
@@ -42,5 +48,6 @@ public sealed class LiveSessionOptions
         SpeakerId = SpeakerId,
         EmotionStyleIds = EmotionStyleIds,
         Paused = Paused,
+        CommentMaxAgeSec = CommentMaxAgeSec,
     };
 }
