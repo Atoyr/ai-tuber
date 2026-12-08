@@ -26,7 +26,7 @@ public sealed class PublishReservationCrossProcessTests : IDisposable
         try {
             if ($Line) { [System.IO.File]::AppendAllText($LogPath, $Line + "`n", (New-Object System.Text.UTF8Encoding($false))) }
             [System.IO.File]::WriteAllText($Ready, 'ready')
-            $deadline = (Get-Date).AddSeconds(60)
+            $deadline = (Get-Date).AddSeconds(180)
             while (-not (Test-Path $Release) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
         } finally { $lock.Dispose() }
         """;
@@ -59,7 +59,8 @@ public sealed class PublishReservationCrossProcessTests : IDisposable
 
     private static async Task WaitForFileAsync(string path, Process process)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(30);
+        // Windows hosted runners can be heavily loaded while the full solution tests run.
+        var deadline = DateTime.UtcNow.AddSeconds(120);
         while (!File.Exists(path))
         {
             Assert.False(process.HasExited, "holder process exited early");
@@ -102,13 +103,24 @@ public sealed class PublishReservationCrossProcessTests : IDisposable
         if (!OperatingSystem.IsWindows()) return;
         string ready = Path.Combine(_dir, "ready"), release = Path.Combine(_dir, "release");
         using var holder = StartHolder(null, ready, release);
-        await WaitForFileAsync(ready, holder);
+        try
+        {
+            await WaitForFileAsync(ready, holder);
 
-        holder.Kill(entireProcessTree: true);
-        holder.WaitForExit();
+            holder.Kill(entireProcessTree: true);
+            holder.WaitForExit();
 
-        var log = new PublishLog(LogPath);
-        Assert.Empty(log.TryReserve(log.NewEntry("tweet-after-crash", "tweet", PublishStatus.Pending, "mine", null)));
-        Assert.Equal(PublishStatus.Pending, Assert.Single(log.ReadAll()).Status);
+            var log = new PublishLog(LogPath);
+            Assert.Empty(log.TryReserve(log.NewEntry("tweet-after-crash", "tweet", PublishStatus.Pending, "mine", null)));
+            Assert.Equal(PublishStatus.Pending, Assert.Single(log.ReadAll()).Status);
+        }
+        finally
+        {
+            if (!holder.HasExited)
+            {
+                holder.Kill(entireProcessTree: true);
+                holder.WaitForExit();
+            }
+        }
     }
 }
