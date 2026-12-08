@@ -237,11 +237,23 @@ public sealed class SqliteMemoryTests : IDisposable
     }
 
     [Fact]
-    public async Task ExpiredRecordsNeverRecallEvenBeforeMaintenance()
+    public void ExpiredRecordsNeverRecall()
     {
         var store = Store();
-        Approve(store, store.AddCandidate("nebula short lived", "s", "e", MemoryAudience.Live, expiresAt: DateTimeOffset.UtcNow.AddMilliseconds(200)));
-        await Task.Delay(250);
+        var record = Approve(store, store.AddCandidate("nebula short lived", "s", "e", MemoryAudience.Live, expiresAt: DateTimeOffset.UtcNow.AddDays(1)));
+        // Make the persisted fixture expire deterministically after approval: on a loaded CI runner,
+        // a short real-time deadline can expire before the approval transaction starts.
+        var expired = DateTimeOffset.UtcNow.AddMinutes(-1);
+        using (var connection = new SqliteConnection("Pooling=False;Data Source=" + store.DatabasePath))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE memories SET expires=$expires, document=json_set(document, '$.ExpiresAt', $date) WHERE id=$id";
+            command.Parameters.AddWithValue("$expires", expired.ToUnixTimeMilliseconds());
+            command.Parameters.AddWithValue("$date", expired.ToString("O"));
+            command.Parameters.AddWithValue("$id", record.Id);
+            Assert.Equal(1, command.ExecuteNonQuery());
+        }
         Assert.Empty(store.Recall(new("nebula", MemoryAudience.Live)));
     }
 

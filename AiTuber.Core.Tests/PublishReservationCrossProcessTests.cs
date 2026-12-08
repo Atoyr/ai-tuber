@@ -37,8 +37,15 @@ public sealed class PublishReservationCrossProcessTests : IDisposable
         File.WriteAllText(script, HolderScript);
         var info = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true };
         foreach (string a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
-                     "-LockPath", LogPath + ".lock", "-LogPath", LogPath, "-Line", pendingLine ?? "", "-Ready", ready, "-Release", release })
+                     "-LockPath", LogPath + ".lock", "-LogPath", LogPath, "-Ready", ready, "-Release", release })
             info.ArgumentList.Add(a);
+        // Windows PowerShell's -File argument parser can discard empty arguments, consuming the
+        // following parameter as the value. Omit the optional parameter entirely when absent.
+        if (pendingLine is not null)
+        {
+            info.ArgumentList.Add("-Line");
+            info.ArgumentList.Add(pendingLine);
+        }
         return Process.Start(info)!;
     }
 
