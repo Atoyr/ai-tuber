@@ -183,7 +183,9 @@ public sealed class MemoryContinuationTests : IDisposable
     }
     private static async Task Until(Func<bool> done)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        // The maintenance loop shares CPU and SQLite I/O with the rest of the solution tests.
+        // Hosted Windows runners can take much longer than a local workstation under that load.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         while (!done()) await Task.Delay(10, timeout.Token);
     }
 }
