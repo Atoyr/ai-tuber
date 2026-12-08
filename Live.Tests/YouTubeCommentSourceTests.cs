@@ -1,4 +1,6 @@
 using System.Net;
+using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text;
 using Medoz.Live;
 
@@ -26,6 +28,102 @@ public class YouTubeCommentSourceTests
 
     private static HttpResponseMessage Json(string body, HttpStatusCode status = HttpStatusCode.OK)
         => new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private sealed class AsyncHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => responder(request, ct);
+    }
+
+    private static Task PollingTask(YouTubeCommentSource source)
+        => (Task)typeof(YouTubeCommentSource).GetField("_worker", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(source)!;
+
+    [Fact]
+    public async Task HttpTimeoutRetriesFromLastPageAndRecoversComments()
+    {
+        var requests = new ConcurrentQueue<string>();
+        var notices = new ConcurrentQueue<CommentSourceNotice>();
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int polls = 0;
+        using var handler = new AsyncHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/videos", StringComparison.Ordinal))
+                return Json("""{"items":[{"liveStreamingDetails":{"activeLiveChatId":"CHAT"}}]}""");
+            requests.Enqueue(request.RequestUri.Query);
+            switch (Interlocked.Increment(ref polls))
+            {
+                case 1:
+                    return Json("""{"items":[],"nextPageToken":"cursor","pollingIntervalMillis":1}""");
+                case 2:
+                    await Task.Delay(System.Threading.Timeout.Infinite, ct); // HttpClient's own timeout, not the session token.
+                    throw new InvalidOperationException("unreachable");
+                default:
+                    return Json("""{"items":[{"id":"new","snippet":{"displayMessage":"recovered"},"authorDetails":{"displayName":"viewer"}}],"nextPageToken":"next","pollingIntervalMillis":60000}""");
+            }
+        });
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        var http = (HttpClient)typeof(YouTubeCommentSource).GetField("_http", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(source)!;
+        http.Timeout = TimeSpan.FromMilliseconds(50);
+        source.Notice += notice =>
+        {
+            notices.Enqueue(notice);
+            if (notice.Level == "info") recovered.TrySetResult();
+        };
+        using var cts = new CancellationTokenSource();
+        source.Start(cts.Token);
+        try
+        {
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.False(cts.IsCancellationRequested);
+            Assert.Equal("recovered", Assert.Single(source.Drain(10)).Message);
+            Assert.Equal(3, Volatile.Read(ref polls));
+            Assert.All(requests.Skip(1), query => Assert.Contains("pageToken=cursor", query));
+            Assert.Equal(["warn", "info"], notices.Select(n => n.Level));
+        }
+        finally
+        {
+            cts.Cancel();
+            await PollingTask(source).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionCancellationStopsPollingDuringRequestOrRetryDelay(bool duringRetry)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retrying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var notices = new ConcurrentQueue<CommentSourceNotice>();
+        int polls = 0;
+        using var handler = new AsyncHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/videos", StringComparison.Ordinal))
+                return Json("""{"items":[{"liveStreamingDetails":{"activeLiveChatId":"CHAT"}}]}""");
+            Interlocked.Increment(ref polls);
+            entered.TrySetResult();
+            if (duringRetry) throw new TaskCanceledException("HTTP timeout", new TimeoutException());
+            await Task.Delay(System.Threading.Timeout.Infinite, ct);
+            throw new InvalidOperationException("unreachable");
+        });
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        source.Notice += notice => { notices.Enqueue(notice); retrying.TrySetResult(); };
+        using var cts = new CancellationTokenSource();
+        source.Start(cts.Token);
+        try
+        {
+            await (duringRetry ? retrying.Task : entered.Task).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            cts.Cancel();
+            await PollingTask(source).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        Assert.Equal(1, Volatile.Read(ref polls));
+        Assert.Equal(duringRetry ? 1 : 0, notices.Count);
+        Assert.DoesNotContain(notices, n => n.Level == "info");
+    }
 
     // ---- videoId 抽出 ----
     [Theory]
@@ -115,6 +213,45 @@ public class YouTubeCommentSourceTests
         Assert.Equal("初見です", page.Comments[1].Message);
         Assert.Equal(2500, page.PollingIntervalMillis);
         Assert.Equal("NEXT_TOKEN", page.NextPageToken);
+    }
+
+    [Fact]
+    public async Task FetchMessages_UsesChannelIdForViewerIdentityAndNeverFallsBackToDisplayName()
+    {
+        var handler = new FakeHandler(_ => Json("""
+            {"items":[
+              {"snippet":{"displayMessage":"nebula"},"authorDetails":{"displayName":"Same","channelId":"UCabcdefghijklmnopqrstuv"}},
+              {"snippet":{"displayMessage":"nebula"},"authorDetails":{"displayName":"Same"}},
+              {"snippet":{"displayMessage":"nebula"}}
+            ]}
+            """));
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        var page = await source.FetchMessagesAsync("CHAT_ID", null, CancellationToken.None);
+        Assert.Equal("UCabcdefghijklmnopqrstuv", page.Comments[0].ViewerId);
+        Assert.Null(page.Comments[1].ViewerId);
+        Assert.Null(page.Comments[2].ViewerId);
+        Assert.DoesNotContain("UCabcdefghijklmnopqrstuv", System.Text.Json.JsonSerializer.Serialize(page.Comments));
+    }
+
+    [Fact]
+    public async Task FetchMessages_KeepsMessageIdAndPublishedAt_ForDeduplication()
+    {
+        var handler = new FakeHandler(_ => Json("""
+            {
+              "items": [
+                { "id": "MSG1", "snippet": { "displayMessage": "やあ", "publishedAt": "2026-12-08T11:00:00.5Z" },
+                  "authorDetails": { "displayName": "太郎" } }
+              ]
+            }
+            """));
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+
+        var page = await source.FetchMessagesAsync("CHAT_ID", pageToken: null, CancellationToken.None);
+
+        var comment = Assert.Single(page.Comments);
+        Assert.Equal("youtube:MSG1", comment.Id);
+        Assert.Equal("youtube", comment.Source);
+        Assert.Equal(new DateTimeOffset(2026, 12, 8, 11, 0, 0, 500, TimeSpan.Zero), comment.SentAt);
     }
 
     [Fact]

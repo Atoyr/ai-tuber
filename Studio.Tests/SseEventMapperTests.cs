@@ -70,6 +70,7 @@ public class SseEventMapperTests
         Assert.NotNull(sseEvent);
         Assert.Equal("note", sseEvent!.Name);
         Assert.Equal("今日は初配信だった", Parse(sseEvent.Data).GetProperty("summary").GetString());
+        Assert.True(Parse(sseEvent.Data).GetProperty("reviewRequired").GetBoolean());
     }
 
     [Fact]
@@ -110,5 +111,54 @@ public class SseEventMapperTests
         var data = Parse(sseEvent.Data);
         Assert.Equal("error", data.GetProperty("level").GetString());
         Assert.Equal("起動に失敗しました", data.GetProperty("message").GetString());
+    }
+
+    // ---- 統合セッション (字幕は実際の再生開始に同期) ----
+
+    [Fact]
+    public void 統合セッションの字幕イベントは再生単位のIDと感情を持つ()
+    {
+        var started = SseEventMapper.Map(new SubtitleStarted(At, "t1-u", 0, "こんにちは。", "joy"), synced: true)!;
+        var ended = SseEventMapper.Map(new SubtitleEnded(At, "t1-u", 0, "cancelled"), synced: true)!;
+
+        Assert.Equal("subtitle", started.Name);
+        Assert.Equal("t1-u", Parse(started.Data).GetProperty("utteranceId").GetString());
+        Assert.Equal("joy", Parse(started.Data).GetProperty("emotion").GetString());
+        Assert.Equal("subtitle-end", ended.Name);
+        Assert.Equal("cancelled", Parse(ended.Data).GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public void 統合セッションのreplyとcommentaryはsyncedで配信画面の二重字幕を防ぐ()
+    {
+        var reply = SseEventMapper.Map(new ReplySpoken(At, "はーい"), synced: true)!;
+        var screen = SseEventMapper.Map(new ScreenCommentarySpoken(At, "敵だ"), synced: true)!;
+        var legacy = SseEventMapper.Map(new ReplySpoken(At, "はーい"))!;
+
+        Assert.True(Parse(reply.Data).GetProperty("synced").GetBoolean());
+        Assert.Equal("commentary", screen.Name);
+        Assert.True(Parse(screen.Data).GetProperty("synced").GetBoolean());
+        Assert.False(Parse(legacy.Data).TryGetProperty("synced", out _)); // 従来の Live は変わらない
+    }
+
+    [Fact]
+    public void 話題選択とターン結果とアバター状態もイベントになる()
+    {
+        var topic = SseEventMapper.Map(new TopicSelected(At, "t1", TopicKind.Screen, ["s3"], "コメントが無いため"), true)!;
+        var turn = SseEventMapper.Map(new TurnCompleted(At, "t1", TopicKind.Screen, "partial", "前半。", "停止により中断"), true)!;
+        var avatar = SseEventMapper.Map(new AvatarStatusChanged(At,
+            new AvatarStatus(AvatarLinkState.Unsupported, "PuruPuru", "neutral 固定", "neutral")), true)!;
+
+        Assert.Equal("s3", Parse(topic.Data).GetProperty("eventIds")[0].GetString());
+        Assert.Equal("Screen", Parse(topic.Data).GetProperty("kind").GetString());
+        Assert.Equal("partial", Parse(turn.Data).GetProperty("status").GetString());
+        Assert.Equal("Unsupported", Parse(avatar.Data).GetProperty("state").GetString());
+    }
+
+    [Fact]
+    public void Stateイベントは統合セッションの状態も含む()
+    {
+        var data = Parse(SseEventMapper.State("Stopped", "Running", "Running", "Stopped", "Running").Data);
+        Assert.Equal("Running", data.GetProperty("unified").GetString());
     }
 }

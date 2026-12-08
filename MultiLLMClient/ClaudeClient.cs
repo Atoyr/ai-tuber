@@ -4,8 +4,11 @@ using System.Text.Json;
 
 namespace Medoz.MultiLLMClient;
 
-public class ClaudeClient : ILLMClient, IChatClient
+public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
 {
+    /// <inheritdoc />
+    public event Action<LlmUsage>? UsageReported;
+
     private readonly HttpClient _httpClient;
     private readonly string _apiKey;
     private string _model { get; set; }
@@ -70,6 +73,8 @@ public class ClaudeClient : ILLMClient, IChatClient
             var responseJson = await response.Content.ReadAsStringAsync();
             using JsonDocument doc = JsonDocument.Parse(responseJson);
 
+            ReportUsage(doc.RootElement, LlmOperation.Text);
+
             // Extract the generated text from response
             var contentElement = doc.RootElement.GetProperty("content");
             var generatedText = string.Empty;
@@ -109,7 +114,7 @@ public class ClaudeClient : ILLMClient, IChatClient
         var messageObjects = messages.Select(m => (object)new { role = m.Role, content = m.Content }).ToArray();
         string jsonContent = BuildRequestJson(system, messageObjects, maxTokens, stream: false);
 
-        return await SendAndParseTextAsync(jsonContent, ct);
+        return await SendAndParseTextAsync(jsonContent, LlmOperation.Chat, ct);
     }
 
     public async Task<string> GenerateWithImageAsync(string system, ImageContent image, string text,
@@ -136,7 +141,7 @@ public class ClaudeClient : ILLMClient, IChatClient
         };
         string jsonContent = BuildRequestJson(system, messageObjects, maxTokens, stream: false);
 
-        return await SendAndParseTextAsync(jsonContent, ct);
+        return await SendAndParseTextAsync(jsonContent, LlmOperation.Vision, ct);
     }
 
     public async IAsyncEnumerable<string> GenerateStreamAsync(string system, IReadOnlyList<ChatMessage> messages,
@@ -160,12 +165,18 @@ public class ClaudeClient : ILLMClient, IChatClient
         using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
 
-        // SSE: "event: xxx" 行と "data: {json}" 行が交互に流れてくる
-        while (!reader.EndOfStream)
+        // SSE: "event: xxx" 行と "data: {json}" 行が交互に流れてくる。
+        // 使用量は message_start (入力) と message_delta (出力の累計) で届く。中断時も受け取った分は通知する
+        var usage = new StreamUsage();
+        bool completed = false;
+        try
+        {
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
             string? line = await reader.ReadLineAsync(ct);
-            if (line is null || !line.StartsWith("data: "))
+            if (line is null) break;
+            if (!line.StartsWith("data: "))
             {
                 continue;
             }
@@ -177,6 +188,28 @@ public class ClaudeClient : ILLMClient, IChatClient
             {
                 var root = doc.RootElement;
                 string? eventType = root.TryGetProperty("type", out var typeProp) ? typeProp.GetString() : null;
+                if (eventType == "error")
+                {
+                    string? errorType = root.TryGetProperty("error", out var error) && error.TryGetProperty("type", out var errorKind)
+                        ? errorKind.GetString() : null;
+                    throw new LlmProviderException(errorType switch
+                    {
+                        "overloaded_error" or "api_error" => LlmErrorKind.ServerError,
+                        "rate_limit_error" => LlmErrorKind.RateLimited,
+                        "authentication_error" or "permission_error" => LlmErrorKind.Authentication,
+                        "invalid_request_error" or "not_found_error" or "request_too_large" => LlmErrorKind.InvalidRequest,
+                        _ => LlmErrorKind.Unknown,
+                    });
+                }
+                if (eventType == "message_start" && root.TryGetProperty("message", out var message) &&
+                    message.TryGetProperty("usage", out var startUsage))
+                {
+                    usage.Apply(startUsage);
+                }
+                else if (eventType == "message_delta" && root.TryGetProperty("usage", out var deltaUsage))
+                {
+                    usage.Apply(deltaUsage);
+                }
                 if (eventType == "content_block_delta" &&
                     root.TryGetProperty("delta", out var delta) &&
                     delta.TryGetProperty("type", out var deltaType) &&
@@ -197,9 +230,59 @@ public class ClaudeClient : ILLMClient, IChatClient
             }
             if (stop)
             {
+                completed = true;
                 yield break;
             }
         }
+        throw new LlmProviderException(LlmErrorKind.Network); // EOF before message_stop is a truncated response.
+        }
+        finally
+        {
+            if (usage.Seen)
+            {
+                LlmUsageNotifier.Raise(UsageReported, usage.ToUsage(_model, completed));
+            }
+        }
+    }
+
+    /// <summary>ストリーミング中に届いた使用量 (後から届いた値で上書き。output_tokens は累計値)。</summary>
+    private sealed class StreamUsage
+    {
+        private long? _input, _cacheCreation, _cacheRead, _output;
+        public bool Seen { get; private set; }
+
+        public void Apply(JsonElement usage)
+        {
+            if (usage.ValueKind != JsonValueKind.Object) return;
+            Seen = true;
+            _input = ReadLong(usage, "input_tokens") ?? _input;
+            _cacheCreation = ReadLong(usage, "cache_creation_input_tokens") ?? _cacheCreation;
+            _cacheRead = ReadLong(usage, "cache_read_input_tokens") ?? _cacheRead;
+            _output = ReadLong(usage, "output_tokens") ?? _output;
+        }
+
+        public LlmUsage ToUsage(string model, bool completed)
+            => new("claude", model, LlmOperation.Stream,
+                   LlmUsageNotifier.Sum(_input, _cacheCreation, _cacheRead), _output, _cacheRead, null, completed);
+    }
+
+    private static long? ReadLong(JsonElement obj, string name)
+        => obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long n)
+            ? n : null;
+
+    /// <summary>非ストリーミング応答の usage を通知する。usage が無い応答も「使用量なし」として通知する。</summary>
+    private void ReportUsage(JsonElement root, LlmOperation operation)
+    {
+        long? input = null, cacheCreation = null, cacheRead = null, output = null;
+        if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+        {
+            input = ReadLong(usage, "input_tokens");
+            cacheCreation = ReadLong(usage, "cache_creation_input_tokens");
+            cacheRead = ReadLong(usage, "cache_read_input_tokens");
+            output = ReadLong(usage, "output_tokens");
+        }
+        LlmUsageNotifier.Raise(UsageReported, new LlmUsage("claude", _model, operation,
+            LlmUsageNotifier.Sum(input, cacheCreation, cacheRead), output, cacheRead));
     }
 
     private string BuildRequestJson(string system, object[] messages, int maxTokens, bool stream)
@@ -218,7 +301,7 @@ public class ClaudeClient : ILLMClient, IChatClient
         return JsonSerializer.Serialize(requestObject);
     }
 
-    private async Task<string> SendAndParseTextAsync(string jsonContent, CancellationToken ct)
+    private async Task<string> SendAndParseTextAsync(string jsonContent, LlmOperation operation, CancellationToken ct)
     {
         var content = new StringContent(jsonContent, Encoding.UTF8, "application/json");
 
@@ -229,7 +312,9 @@ public class ClaudeClient : ILLMClient, IChatClient
 
             var responseJson = await response.Content.ReadAsStringAsync(ct);
             using JsonDocument doc = JsonDocument.Parse(responseJson);
-            return ExtractText(doc.RootElement);
+            string text = ExtractText(doc.RootElement);
+            ReportUsage(doc.RootElement, operation);
+            return text;
         }
         catch (HttpRequestException ex)
         {

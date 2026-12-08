@@ -8,7 +8,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Microsoft.Data.Sqlite.Core + SQLite3 Multiple Ciphers: plaintext behaviour is standard SQLite;
+         encryption is used only when MEMORY_DB_ENCRYPTION=1 supplies a key (docs/memory-encryption.md). -->
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.15" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3mc" Version="2.1.11" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.15" />
     <ProjectReference Include="..\MultiLLMClient\Medoz.MultiLLMClient.csproj" />
+    <InternalsVisibleTo Include="Medoz.AiTuber.Core.Tests" />
   </ItemGroup>
 
 </Project>

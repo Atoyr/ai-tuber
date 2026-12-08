@@ -17,6 +17,13 @@ namespace Medoz.Live;
 /// - フィルタ違反時は応答を破棄し、そのターンの user メッセージも履歴から破棄
 /// - キャンセル時に発話ログ末尾50件を要約して <see cref="SharedMemory"/> に保存
 /// - ストリーミング (文単位・2キューTTS) / 非ストリーミング (一括生成) の両経路
+///
+/// 安全性 (TODO.md 第1段階):
+/// - 既定は安全優先: 応答全体を取得して <see cref="ModerationFilter.Check"/> で審査してから発話する。
+///   文をまたぐ違反・判定不能・長すぎる応答は一切発話しない
+/// - 低遅延モード (lowLatencySpeech) は確定した文から発話する。既に流れた音声は撤回できない旨を開始時に通知する
+/// - 1ターンの生成には期限 (<see cref="LiveSessionLimits.GenerationTimeout"/>)、終了時の要約にも期限
+///   (<see cref="LiveSessionLimits.SummaryTimeout"/>) を設け、要約できなくても停止する
 /// </summary>
 public sealed class LiveSession : IAsyncDisposable
 {
@@ -24,12 +31,15 @@ public sealed class LiveSession : IAsyncDisposable
     private readonly Persona _persona;
     private readonly ModerationFilter _filter;
     private readonly SharedMemory _memory;
+    private readonly string _memorySessionId = Guid.NewGuid().ToString("N");
     private readonly ISynthesizer _synthesizer;
     private readonly IAudioSink _sink;
     private readonly TtsPipeline _ttsPipeline;
     private readonly CommentSelector _selector = new();
     private readonly int _historyTurns;
     private readonly bool _useStreaming;
+    private readonly bool _lowLatencySpeech;
+    private readonly LiveSessionLimits _limits;
 
     private readonly object _optionsLock = new();
     private readonly LiveSessionOptions _options;
@@ -42,6 +52,9 @@ public sealed class LiveSession : IAsyncDisposable
     /// <summary>現在のセッション状態。</summary>
     public SessionState State { get; private set; } = SessionState.Stopped;
 
+    /// <summary>発話モード ("safe" = 全文審査後に発話 / "lowLatency" = 文単位で即発話・撤回不可)。</summary>
+    public string SpeechMode => _lowLatencySpeech ? "lowLatency" : "safe";
+
     /// <summary>ループ・状態遷移の通知 (UI・コンソールへ)。購読者例外はループを殺さない。</summary>
     public event Action<LiveEvent>? EventRaised;
 
@@ -50,11 +63,16 @@ public sealed class LiveSession : IAsyncDisposable
     /// <param name="synthesizer">文 → wav の合成 (テスト用にインターフェース受け)。</param>
     /// <param name="sink">wav → 再生 (テスト用にインターフェース受け)。</param>
     /// <param name="historyTurns">Claude に渡す直近会話ターン数 (実行中は変えない)。</param>
-    /// <param name="useStreaming">ストリーミング経路を使うか (実行中は変えない)。</param>
+    /// <param name="useStreaming">ストリーミング API で生成し、文単位・感情タグ付きで合成するか (実行中は変えない)。</param>
+    /// <param name="lowLatencySpeech">
+    /// true なら全文審査を待たず確定した文から発話する (低遅延・撤回不可)。既定 false (全文審査後に発話)。
+    /// </param>
+    /// <param name="limits">期限 (生成・要約) の設定。null なら既定値。</param>
     public LiveSession(LiveSessionOptions options, ICommentSource source,
                        Persona persona, ModerationFilter filter, SharedMemory memory,
                        ISynthesizer synthesizer, IAudioSink sink,
-                       int historyTurns = 12, bool useStreaming = true)
+                       int historyTurns = 12, bool useStreaming = true,
+                       bool lowLatencySpeech = false, LiveSessionLimits? limits = null)
     {
         _options = options?.Clone() ?? throw new ArgumentNullException(nameof(options));
         _source = source ?? throw new ArgumentNullException(nameof(source));
@@ -65,6 +83,8 @@ public sealed class LiveSession : IAsyncDisposable
         _sink = sink ?? throw new ArgumentNullException(nameof(sink));
         _historyTurns = historyTurns;
         _useStreaming = useStreaming;
+        _lowLatencySpeech = lowLatencySpeech && useStreaming;
+        _limits = limits ?? new LiveSessionLimits();
         _ttsPipeline = new TtsPipeline(_synthesizer, _sink);
     }
 
@@ -75,9 +95,11 @@ public sealed class LiveSession : IAsyncDisposable
     public LiveSession(LiveSessionOptions options, ICommentSource source,
                        Persona persona, ModerationFilter filter, SharedMemory memory,
                        VoicevoxClient voicevox, AudioPlayer player,
-                       int historyTurns = 12, bool useStreaming = true)
+                       int historyTurns = 12, bool useStreaming = true,
+                       bool lowLatencySpeech = false, LiveSessionLimits? limits = null)
         : this(options, source, persona, filter, memory,
-               new VoicevoxSynthesizer(voicevox), new AudioPlayerSink(player), historyTurns, useStreaming)
+               new VoicevoxSynthesizer(voicevox), new AudioPlayerSink(player), historyTurns, useStreaming,
+               lowLatencySpeech, limits)
     {
     }
 
@@ -98,8 +120,23 @@ public sealed class LiveSession : IAsyncDisposable
     public async Task RunAsync(CancellationToken ct)
     {
         SetState(SessionState.Starting);
-        _source.Start(ct);
+        try
+        {
+            _source.Start(ct);
+        }
+        catch
+        {
+            SetState(SessionState.Faulted); // コメントソースの起動失敗。リソースは DisposeAsync で解放される
+            throw;
+        }
         SetState(SessionState.Running);
+        if (MemoryContext.ViewerNotice(_memory) is { } memoryNotice)
+            Raise(new SessionNotice(DateTimeOffset.Now, "warn", memoryNotice));
+        if (_lowLatencySpeech)
+        {
+            Raise(new SessionNotice(DateTimeOffset.Now, "warn",
+                "低遅延発話モードです: 文ごとに審査して即発話するため、既に流れた音声は撤回できず、文をまたぐ違反は検出できません。"));
+        }
 
         var history = new List<ChatMessage>();   // Claude に渡す会話履歴
         var topicsLog = new List<string>();       // 配信メモ用の発話ログ
@@ -121,8 +158,10 @@ public sealed class LiveSession : IAsyncDisposable
                     continue;
                 }
 
+                ReportDroppedComments();
+
                 // 溜まっているコメントを広めに拾い、優先度 (初見・質問優先) で最大5件を選ぶ
-                var drained = _source.Drain(50);
+                var drained = DropExpired(_source.Drain(50), snap.CommentMaxAgeSec);
                 var comments = _selector.Select(drained, 5);
                 string userMessage;
                 if (comments.Count > 0)
@@ -146,50 +185,19 @@ public sealed class LiveSession : IAsyncDisposable
                 history.Add(new ChatMessage("user", userMessage));
                 LiveMessages.TrimHistory(history, _historyTurns);
 
-                string? reply;
-                if (_useStreaming)
+                var request = MemoryContext.ForTurn(_memory, history, comments);
+                bool usesRecalledMemory = request[^1].Content != history[^1].Content;
+                string? reply = await RunTurnAsync(request, snap, ct);
+                if (reply is null)
                 {
-                    // ストリーミング: トークン → 文分割 → 文ごとにフィルタ → 感情タグ分離 → 2キューで合成/再生を並行化
-                    var spoken = new StringBuilder();
-                    EmotionStyleMap styleMap = GetStyleMap(snap);
-                    var segments = LiveSpeech.ToSegmentsAsync(
-                        _persona.GenerateStreamAsync(history, maxTokens: 200, ct),
-                        _filter, styleMap, spoken, ct);
-                    try
-                    {
-                        await _ttsPipeline.RunAsync(segments, ct);
-                    }
-                    catch (FilterViolationException ex)
-                    {
-                        // フィルタ違反時: 応答を破棄し、そのターンの履歴も破棄して次へ (既存仕様に準拠)
-                        Raise(new ReplySkipped(DateTimeOffset.Now, ex.Message));
-                        history.RemoveAt(history.Count - 1);
-                        continue;
-                    }
-                    reply = spoken.ToString();
-                    if (reply.Length == 0)
-                    {
-                        // 発話内容が無かった (タグのみ等): 履歴を汚さず次へ
-                        history.RemoveAt(history.Count - 1);
-                        continue;
-                    }
-                }
-                else
-                {
-                    // 旧経路: 一括生成 → フィルタ → 合成 → 再生
-                    reply = await _persona.GenerateAsync(history, maxTokens: 200, ct);
-                    if (!_filter.IsSafe(reply))
-                    {
-                        Raise(new ReplySkipped(DateTimeOffset.Now, $"フィルタに掛かった応答: {reply}"));
-                        history.RemoveAt(history.Count - 1);
-                        continue;
-                    }
-                    byte[] wav = await _synthesizer.SynthesizeAsync(new SpeechSegment(reply, snap.SpeakerId), ct);
-                    await _sink.PlayAsync(wav, ct);
+                    // 破棄・失敗 (理由は ReplySkipped で通知済み): そのターンの user メッセージも破棄して次へ
+                    history.RemoveAt(history.Count - 1);
+                    continue;
                 }
 
-                history.Add(new ChatMessage("assistant", reply));
-                topicsLog.Add(reply);
+                if (usesRecalledMemory) history.RemoveAt(history.Count - 1);
+                else history.Add(new ChatMessage("assistant", reply));
+                if (!_memory.Store.Policy.ViewerMemoryEnabled && !usesRecalledMemory) topicsLog.Add(reply);
                 Raise(new ReplySpoken(DateTimeOffset.Now, reply));
             }
         }
@@ -215,6 +223,141 @@ public sealed class LiveSession : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 1ターン分の生成・審査・発話。発話した本文を返す。破棄・失敗時は理由を通知して null。
+    /// セッション自体のキャンセル (ct) は OperationCanceledException として伝播する。
+    /// </summary>
+    private async Task<string?> RunTurnAsync(List<ChatMessage> history, LiveSessionOptions snap, CancellationToken ct)
+    {
+        using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        turnCts.CancelAfter(_limits.GenerationTimeout);
+        try
+        {
+            if (_lowLatencySpeech)
+            {
+                return await RunLowLatencyTurnAsync(history, snap, turnCts.Token);
+            }
+
+            // 安全優先: 応答全体を取得 → 全文審査 → 発話
+            string full = _useStreaming
+                ? await CollectAsync(_persona.GenerateStreamAsync(history, maxTokens: 200, turnCts.Token), turnCts.Token)
+                : await _persona.GenerateAsync(history, maxTokens: 200, turnCts.Token).WaitAsync(turnCts.Token);
+            full = full.Trim();
+            if (full.Length == 0)
+            {
+                return null; // 発話内容なし: 履歴を汚さず次へ (通知はしない。従来挙動)
+            }
+            ModerationResult verdict = _filter.Check(full, ModerationPurpose.LiveSpeech);
+            if (!verdict.Allowed)
+            {
+                Raise(new ReplySkipped(DateTimeOffset.Now, $"フィルタに掛かった応答 ({verdict.Reason})"));
+                return null;
+            }
+
+            if (!_useStreaming)
+            {
+                // 旧経路: 一括で1セグメント (感情タグ解析なし)
+                byte[] wav = await _synthesizer.SynthesizeAsync(new SpeechSegment(full, snap.SpeakerId), turnCts.Token).WaitAsync(turnCts.Token);
+                turnCts.Token.ThrowIfCancellationRequested();
+                await _sink.PlayAsync(wav, turnCts.Token);
+                return full;
+            }
+
+            // 審査済みの全文を文単位・感情タグ付きで合成/再生する (合成と再生は並行)
+            var spoken = new StringBuilder();
+            var segments = LiveSpeech.ToSegmentsAsync(SingleAsync(full), _filter, GetStyleMap(snap), spoken, turnCts.Token);
+            await _ttsPipeline.RunAsync(segments, turnCts.Token);
+            return spoken.Length == 0 ? null : spoken.ToString();
+        }
+        catch (FilterViolationException ex)
+        {
+            Raise(new ReplySkipped(DateTimeOffset.Now, ex.Message));
+            return null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            Raise(new ReplySkipped(DateTimeOffset.Now,
+                $"応答の生成・発話が期限 ({_limits.GenerationTimeout.TotalSeconds:0}秒) を超えたため中止しました"));
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // LLM / VOICEVOX / 再生の一時的な失敗はそのターンだけ諦めてループを続ける
+            Raise(new ReplySkipped(DateTimeOffset.Now, $"応答の生成・発話に失敗しました: {LlmErrorClassifier.Describe(LlmErrorClassifier.Classify(ex))}"));
+            return null;
+        }
+    }
+
+    // 低遅延: トークン → 文分割 → 文ごとに審査 → 即合成・再生。既に再生した文は撤回できない。
+    private async Task<string?> RunLowLatencyTurnAsync(List<ChatMessage> history, LiveSessionOptions snap, CancellationToken ct)
+    {
+        var spoken = new StringBuilder();
+        var segments = LiveSpeech.ToSegmentsAsync(
+            _persona.GenerateStreamAsync(history, maxTokens: 200, ct),
+            _filter, GetStyleMap(snap), spoken, ct);
+        try
+        {
+            await _ttsPipeline.RunAsync(segments, ct);
+        }
+        catch (Exception ex) when (spoken.Length > 0 && ex is not OperationCanceledException)
+        {
+            // 途中失敗: 一部は既に流れている可能性がある (撤回不可) ことを明示する
+            Raise(new SessionNotice(DateTimeOffset.Now, "warn",
+                $"応答の途中で中止しました。中止前に流れた音声は撤回できません: {spoken}"));
+            throw;
+        }
+        return spoken.Length == 0 ? null : spoken.ToString();
+    }
+
+    private static async Task<string> CollectAsync(IAsyncEnumerable<string> tokens, CancellationToken ct)
+    {
+        var sb = new StringBuilder();
+        await foreach (string token in CancellableTokens(tokens, ct))
+        {
+            sb.Append(token);
+            if (sb.Length > ModerationFilter.MaxLengthFor(ModerationPurpose.LiveSpeech) * 4)
+            {
+                break; // 異常に長い応答は審査で落ちるので、それ以上読まない (メモリ保護)
+            }
+        }
+        return sb.ToString();
+    }
+
+    internal static async IAsyncEnumerable<string> CancellableTokens(IAsyncEnumerable<string> tokens,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        var enumerator = tokens.GetAsyncEnumerator(ct);
+        Task<bool>? pending = null;
+        try
+        {
+            while (await (pending = enumerator.MoveNextAsync().AsTask()).WaitAsync(ct))
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return enumerator.Current;
+            }
+        }
+        finally
+        {
+            // Async iterators cannot be disposed while MoveNext is still running. Dispose after it settles;
+            // never block session shutdown on a provider that ignores cancellation.
+            if (pending is { IsCompleted: false })
+            {
+                _ = pending.ContinueWith(async t =>
+                {
+                    _ = t.Exception;
+                    try { await enumerator.DisposeAsync(); } catch { }
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).Unwrap();
+            }
+            else await enumerator.DisposeAsync().AsTask().WaitAsync(ct);
+        }
+    }
+
+    private static async IAsyncEnumerable<string> SingleAsync(string text)
+    {
+        await Task.CompletedTask;
+        yield return text;
+    }
+
     // 配信メモを生成して SharedMemory に保存する (発話ログ末尾50件を要約)。topicsLog が空なら何もしない。
     private async Task SaveStreamNoteAsync(List<string> topicsLog)
     {
@@ -226,17 +369,73 @@ public sealed class LiveSession : IAsyncDisposable
         {
             new("user", LiveMessages.BuildSummaryRequest(topicsLog)),
         };
+        // 要約には期限を設ける (LLM が応答しなくても停止できるように)
+        using var summaryCts = new CancellationTokenSource(_limits.SummaryTimeout);
         try
         {
-            string summary = await _persona.GenerateAsync(summaryRequest, maxTokens: 150, CancellationToken.None);
-            _memory.AddStreamNote(summary);
+            string summary = await _persona.GenerateAsync(summaryRequest, maxTokens: 150, summaryCts.Token).WaitAsync(summaryCts.Token);
+            ModerationResult verdict = _filter.Check(summary, ModerationPurpose.Summary);
+            if (!verdict.Allowed)
+            {
+                Raise(new ReplySkipped(DateTimeOffset.Now, $"配信メモを保存しませんでした ({verdict.Reason})"));
+                return;
+            }
+            _memory.AddStreamCandidate(summary, _memorySessionId);
             Raise(new StreamNoteSaved(DateTimeOffset.Now, summary));
+        }
+        catch (OperationCanceledException)
+        {
+            Raise(new ReplySkipped(DateTimeOffset.Now,
+                $"配信メモ生成が期限 ({_limits.SummaryTimeout.TotalSeconds:0}秒) を超えたため保存せずに停止しました"));
         }
         catch (Exception ex)
         {
             // 配信メモ生成失敗はループを落とさない (ログ相当は Skipped 理由として通知)
-            Raise(new ReplySkipped(DateTimeOffset.Now, $"配信メモ生成失敗: {ex.Message}"));
+            Raise(new ReplySkipped(DateTimeOffset.Now, $"配信メモ生成失敗: {LlmErrorClassifier.Describe(LlmErrorClassifier.Classify(ex))}"));
         }
+    }
+
+    private long _reportedDrops;
+
+    /// <summary>コメントキューの上限超過で破棄した件数 (ソースが <see cref="IDropCounter"/> を実装していれば)。</summary>
+    public long DroppedComments => (_source as IDropCounter)?.DroppedCount ?? 0;
+
+    // 前回通知以降にキュー上限で破棄されたコメントがあれば通知する
+    private void ReportDroppedComments()
+    {
+        long dropped = DroppedComments;
+        if (dropped > _reportedDrops)
+        {
+            Raise(new SessionNotice(DateTimeOffset.Now, "warn",
+                $"コメントが多すぎるため古いものから {dropped - _reportedDrops} 件破棄しました (累計 {dropped} 件)"));
+            Raise(new CommentsDiscarded(DateTimeOffset.Now, "queue", dropped - _reportedDrops));
+            _reportedDrops = dropped;
+        }
+    }
+
+    private long _expiredComments;
+
+    /// <summary>投稿時刻が古すぎて破棄したコメントの累計件数。</summary>
+    public long ExpiredComments => Interlocked.Read(ref _expiredComments);
+
+    // 投稿時刻が分かり、maxAgeSec より古いコメントを破棄して通知する (TODO.md 第1段階「入力・イベントの上限」の時間期限)
+    private IReadOnlyList<Comment> DropExpired(IReadOnlyList<Comment> comments, double maxAgeSec)
+    {
+        if (maxAgeSec <= 0 || comments.Count == 0)
+        {
+            return comments;
+        }
+        DateTimeOffset now = DateTimeOffset.Now;
+        var fresh = comments.Where(c => c.SentAt is not { } sent || (now - sent).TotalSeconds <= maxAgeSec).ToList();
+        int expired = comments.Count - fresh.Count;
+        if (expired > 0)
+        {
+            Interlocked.Add(ref _expiredComments, expired);
+            Raise(new SessionNotice(now, "info",
+                $"投稿から {maxAgeSec:0} 秒を過ぎたコメントを {expired} 件破棄しました (累計 {ExpiredComments} 件)"));
+            Raise(new CommentsDiscarded(now, "expired", expired));
+        }
+        return fresh;
     }
 
     private LiveSessionOptions SnapshotOptions()
@@ -292,4 +491,14 @@ public sealed class LiveSession : IAsyncDisposable
         _source.Dispose();
         return ValueTask.CompletedTask;
     }
+}
+
+/// <summary>配信ループの期限設定 (停止の期限。TODO.md 第1段階)。</summary>
+public sealed record LiveSessionLimits
+{
+    /// <summary>1ターンの生成・合成・再生の上限。超えたらそのターンを破棄して次へ。</summary>
+    public TimeSpan GenerationTimeout { get; init; } = TimeSpan.FromSeconds(90);
+
+    /// <summary>終了時の配信メモ要約の上限。超えたら保存せず停止する。</summary>
+    public TimeSpan SummaryTimeout { get; init; } = TimeSpan.FromSeconds(30);
 }

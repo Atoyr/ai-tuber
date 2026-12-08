@@ -8,11 +8,16 @@ using Medoz.Studio.Apps;
 using Medoz.Studio.Commentary;
 using Medoz.Studio.Events;
 using Medoz.Studio.LiveHosting;
+using Medoz.Studio.Observability;
+using Medoz.Studio.Security;
+using Medoz.Studio.Sessions;
 using Medoz.Studio.Settings;
+using Medoz.Studio.Unified;
 using Medoz.Voicevox;
 
 // AITuber Studio (配信コントロールパネル / ローカル Web UI)。設計: docs/studio-architecture.md
-// - http://127.0.0.1:5100 固定 (localhost のみ・認証なし・LAN 非公開)。ポートは STUDIO_PORT で変更可
+// - http://127.0.0.1:5100 固定 (localhost のみ・LAN 非公開)。ポートは STUDIO_PORT で変更可
+// - 操作保護: Host / Origin の許可リストと、状態変更要求の操作トークン (StudioRequestGuard)
 // - 会話ログ閲覧 (SSE)・設定変更 (data/studio.json)・VOICEVOX / PuruPuruPNGTuber の起動・配信の開始/停止
 // - 外部投稿はしない (発話・プロセス起動のみ)
 //
@@ -35,6 +40,9 @@ builder.Logging.SetMinimumLevel(LogLevel.Warning); // コンソールは会話�
 // --- サービス構築 (ハンドラは薄く、ロジックはサービスクラスに置く) ---
 var settingsStore = new StudioSettingsStore();
 var broker = new EventBroker();
+var guard = new StudioRequestGuard(port);
+// 配信と実況の発話資源を1つの調停役で排他する (別プロセスとも data/locks/speech.lock で排他)
+var coordinator = SessionCoordinator.WithSpeechLock(AppConfig.LoadFromEnvironment().DataDir);
 
 // LiveEvent → SSE。SessionStateChanged は state イベントとして別経路で合成して流す
 StudioStateNotifier? notifier = null;
@@ -49,7 +57,7 @@ var liveHost = new LiveSessionHost(settingsStore, liveEvent =>
     {
         notifier?.PublishIfChanged();
     }
-});
+}, coordinator);
 // ゲーム実況イベント → SSE (発話は commentary、診断は log、状態変化は state)
 var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
 {
@@ -65,21 +73,41 @@ var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
             notifier?.PublishIfChanged();
             break;
     }
-});
+}, coordinator);
+// 統合セッション (コメント + 画面を単一の発話経路で話す)。字幕は実際の再生開始に合わせた subtitle イベント
+var unifiedHost = new UnifiedSessionHost(settingsStore, unifiedEvent =>
+{
+    var sseEvent = SseEventMapper.Map(unifiedEvent, synced: true);
+    if (sseEvent is not null)
+    {
+        broker.Publish(sseEvent);
+    }
+    else if (unifiedEvent is SessionStateChanged)
+    {
+        notifier?.PublishIfChanged();
+    }
+}, coordinator);
 var launcher = new AppLauncher(new ProcessRunner(), AppConfig.LoadFromEnvironment);
-notifier = new StudioStateNotifier(broker, launcher, liveHost, commentaryHost);
+notifier = new StudioStateNotifier(broker, launcher, liveHost, commentaryHost, unifiedHost);
 
 builder.Services.AddSingleton(settingsStore);
+builder.Services.AddSingleton<MemoryMaintenanceService>();
+builder.Services.AddHostedService(services => services.GetRequiredService<MemoryMaintenanceService>());
 builder.Services.AddSingleton(broker);
 builder.Services.AddSingleton(liveHost);
 builder.Services.AddSingleton(commentaryHost);
+builder.Services.AddSingleton(unifiedHost);
 builder.Services.AddSingleton(launcher);
 builder.Services.AddSingleton(notifier);
 
 var app = builder.Build();
 
+// Host / Origin / 操作トークンの検証 (静的ファイルを含む全要求の前段)
+app.Use((context, next) => guard.InvokeAsync(context, () => next(context)));
+
 app.UseDefaultFiles();  // / → wwwroot/index.html
 app.UseStaticFiles();
+app.MapMemoryEndpoints(settingsStore);
 
 var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -100,6 +128,32 @@ async Task<IResult> RunAppAction(Func<Task> action)
     }
 }
 
+// トークン使用量 (プロバイダが応答で報告した値の累計)。料金は運用者が LLM_PRICE_* で単価を設定したときだけ推定する。
+// supported=false は「使用量を通知しないクライアント」で、0 トークンという意味ではない
+static object? UsageJson(Medoz.MultiLLMClient.LlmUsageTotals? usage) => usage is null ? null : new
+{
+    supported = usage.Supported,
+    responses = usage.Responses,
+    responsesWithoutUsage = usage.ResponsesWithoutUsage,
+    incompleteStreams = usage.IncompleteStreams,
+    inputTokens = usage.InputTokens,
+    outputTokens = usage.OutputTokens,
+    cachedInputTokens = usage.CachedInputTokens,
+    reasoningTokens = usage.ReasoningTokens,
+    // null = 単価・上限が未設定。estimatedCost null = 単価なし (トークン上限のみ)。lowerBound = 実際はこれ以上の可能性
+    budget = usage.Cost is not { } cost ? null : new
+    {
+        currency = cost.Currency,
+        estimatedCost = cost.EstimatedCost,
+        lowerBound = cost.LowerBound,
+        unpricedResponses = cost.UnpricedResponses,
+        costLimit = cost.CostLimit,
+        tokenLimit = cost.TokenLimit,
+        costLevel = cost.CostLevel.ToString(),
+        tokenLevel = cost.TokenLevel.ToString(),
+    },
+};
+
 // GET /api/status 用の合成ステータス
 async Task<object> BuildStatusAsync()
 {
@@ -108,6 +162,7 @@ async Task<object> BuildStatusAsync()
     var pp = launcher.Purupuru.Current();
     var live = liveHost.Status();
     var commentary = commentaryHost.Status();
+    var unified = unifiedHost.Status();
 
     return new
     {
@@ -119,15 +174,59 @@ async Task<object> BuildStatusAsync()
             source = live.Source,
             persona = live.PersonaName,
             startedAt = live.StartedAt,
+            // 停止中も次回の発話モードを表示する (低遅延モードは撤回不可の注意を UI に出す)
+            speechMode = live.SpeechMode ?? (AppConfig.LoadFromEnvironment().LowLatencySpeech ? "lowLatency" : "safe"),
+            droppedComments = live.DroppedComments,
+            llmUsage = UsageJson(liveHost.LlmUsage),
         },
         commentary = new
         {
             state = commentary.State,
             window = commentary.Window,
             startedAt = commentary.StartedAt,
+            llmUsage = UsageJson(commentaryHost.LlmUsage),
         },
+        unified = new
+        {
+            state = unified.State,
+            source = unified.Source,
+            window = unified.Window,
+            persona = unified.PersonaName,
+            startedAt = unified.StartedAt,
+            avatar = unified.Avatar is { } avatar
+                ? new { state = avatar.State.ToString(), adapter = avatar.Adapter, detail = avatar.Detail, expression = avatar.Expression }
+                : null,
+            screenAvailable = unified.Stats?.ScreenAvailable,
+            screenStatus = unified.Stats?.ScreenStatus,
+            lastScreenAt = unified.Stats?.LastScreenAt,
+            pendingComments = unified.Stats?.Topics.Pending ?? 0,
+            expiredComments = unified.Stats?.Topics.Expired ?? 0,
+            duplicateComments = unified.Stats?.Topics.Duplicates ?? 0,
+            droppedComments = (unified.Stats?.DroppedComments ?? 0) + (unified.Stats?.Topics.Overflow ?? 0),
+            staleScreens = unified.Stats?.Topics.StaleScreens ?? 0,
+            turns = unified.Stats?.Turns ?? 0,
+            llmCalls = unified.Stats?.LlmCalls ?? 0,
+            llmErrors = unified.Stats?.LlmErrors,
+            llmUsage = UsageJson(unifiedHost.LlmUsage),
+        },
+        // 運用状態の観測値 (遅延・沈黙・審査・失敗・破棄)。視聴者情報・本文・パス・認証情報は含めない
+        observability = new
+        {
+            live = StudioObservation.Summary(liveHost.Observation),
+            unified = StudioObservation.Summary(unifiedHost.Observation),
+            commentary = StudioObservation.Summary(commentaryHost.Observation),
+        },
+        events = new { dropped = broker.DroppedCount, subscribers = broker.SubscriberCount },
+        settings = new { loadError = settingsStore.LoadError, warnings = settingsStore.LoadWarnings },
     };
 }
+
+// --- 操作トークン (同一オリジンの画面だけが読める。Host / Origin 検証の後段) ---
+app.MapGet("/api/session", (HttpContext context) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    return Results.Json(new { token = guard.Token, header = StudioRequestGuard.TokenHeader }, jsonOptions);
+});
 
 // --- ステータス ---
 app.MapGet("/api/status", async () =>
@@ -135,6 +234,20 @@ app.MapGet("/api/status", async () =>
     var status = await BuildStatusAsync();
     notifier?.PublishIfChanged();
     return Results.Json(status, jsonOptions);
+});
+
+// --- 観測値の詳細 (評価記録の下書きと同じ算出。発話本文はキャラクターの発話のみ・伏せ字済み) ---
+app.MapGet("/api/observability", () =>
+{
+    object? Detail(Medoz.Live.Evaluation.SessionObservation? observation) => observation is null ? null : new
+    {
+        header = observation.Header,
+        recordFile = observation.RecordPath is { } path ? Path.GetFileName(path) : null,
+        recordError = observation.RecordError,
+        metrics = observation.Metrics(),
+    };
+    return Results.Json(new { live = Detail(liveHost.Observation), unified = Detail(unifiedHost.Observation),
+                               commentary = Detail(commentaryHost.Observation) }, jsonOptions);
 });
 
 // --- 外部アプリの起動・停止 ---
@@ -158,10 +271,7 @@ app.MapPost("/api/live/start", (LiveStartRequest request) =>
     {
         return Results.Json(new { error = "source (manual / twitch / youtube) を指定してください。" }, jsonOptions, statusCode: 400);
     }
-    if (commentaryHost.Status().State == "Running")
-    {
-        return Results.Json(new { error = "ゲーム実況の実行中は配信セッションを開始できません (発話が重なるため)。先に実況を停止してください。" }, jsonOptions, statusCode: 409);
-    }
+    // 実況との排他は SessionCoordinator が原子的に判定する (同時開始でも片方だけが成功し、もう片方は 409)
     try
     {
         var status = liveHost.Start(request.Source, request.Target);
@@ -197,9 +307,24 @@ app.MapPost("/api/live/comment", (CommentRequest request) =>
     {
         return Results.Json(new { error = "text を指定してください。" }, jsonOptions, statusCode: 400);
     }
+    // 入力上限 (超過は切り詰めず拒否して、UI に分かるようにする)
+    if (request.Text.Length > CommentLimits.MaxMessageLength || (request.Author?.Length ?? 0) > CommentLimits.MaxAuthorLength)
+    {
+        return Results.Json(new { error = $"コメントは {CommentLimits.MaxMessageLength} 文字、名前は {CommentLimits.MaxAuthorLength} 文字までです。" },
+                            jsonOptions, statusCode: 400);
+    }
     try
     {
-        liveHost.InjectComment(string.IsNullOrWhiteSpace(request.Author) ? "テスト" : request.Author, request.Text);
+        string author = string.IsNullOrWhiteSpace(request.Author) ? "テスト" : request.Author;
+        // 統合セッション実行中はそちらへ (配信セッションとは排他なので同時に両方は動かない)
+        if (unifiedHost.IsRunning)
+        {
+            unifiedHost.InjectComment(author, request.Text);
+        }
+        else
+        {
+            liveHost.InjectComment(author, request.Text);
+        }
         return Results.Json(new { ok = true }, jsonOptions);
     }
     catch (LiveSessionHostException ex)
@@ -223,12 +348,7 @@ app.MapGet("/api/windows", () =>
 
 app.MapPost("/api/commentary/start", (CommentaryStartRequest request) =>
 {
-    // 配信セッションと実況の同時実行は発話が重なるため相互排他にする
-    string liveState = liveHost.Status().State;
-    if (liveState is nameof(SessionState.Starting) or nameof(SessionState.Running))
-    {
-        return Results.Json(new { error = "配信セッションの実行中はゲーム実況を開始できません (発話が重なるため)。先に配信を停止してください。" }, jsonOptions, statusCode: 409);
-    }
+    // 配信セッションとの排他は SessionCoordinator が原子的に判定する (発話が重なるため)
     try
     {
         var status = commentaryHost.Start(request?.Window, request?.Game);
@@ -250,6 +370,41 @@ app.MapPost("/api/commentary/stop", async () =>
         var status = await commentaryHost.StopAsync();
         notifier?.PublishIfChanged();
         broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "info", "ゲーム実況を停止しました"));
+        return Results.Json(new { state = status.State }, jsonOptions);
+    }
+    catch (LiveSessionHostException ex)
+    {
+        return Results.Json(new { error = ex.Message }, jsonOptions, statusCode: ex.StatusCode);
+    }
+});
+
+// --- 統合セッション (コメント + 画面。音声は1経路) ---
+app.MapPost("/api/unified/start", (UnifiedStartRequest request) =>
+{
+    try
+    {
+        var status = unifiedHost.Start(request?.Source, request?.Target, request?.Window, request?.Game,
+                                       request?.Avatar ?? true);
+        notifier?.PublishIfChanged();
+        broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "info",
+            status.Window is null ? "統合セッションを開始しました (画面なし・コメントのみ)"
+                                  : $"統合セッションを開始しました (画面: {status.Window})"));
+        return Results.Json(new { state = status.State, source = status.Source, window = status.Window, startedAt = status.StartedAt }, jsonOptions);
+    }
+    catch (LiveSessionHostException ex)
+    {
+        broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "error", ex.Message));
+        return Results.Json(new { error = ex.Message }, jsonOptions, statusCode: ex.StatusCode);
+    }
+});
+
+app.MapPost("/api/unified/stop", async () =>
+{
+    try
+    {
+        var status = await unifiedHost.StopAsync();
+        notifier?.PublishIfChanged();
+        broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "info", "統合セッションを停止しました"));
         return Results.Json(new { state = status.State }, jsonOptions);
     }
     catch (LiveSessionHostException ex)
@@ -305,38 +460,52 @@ app.MapPut("/api/settings", (SettingsPatch patch) =>
     {
         return Results.Json(new { error = "変更する項目を immediate / nextSession のいずれかに指定してください。" }, jsonOptions, statusCode: 400);
     }
+    var validationErrors = StudioSettingsValidator.Validate(patch);
+    if (validationErrors.Count > 0)
+    {
+        // 1件でも不正なら何も保存しない
+        return Results.Json(new { error = string.Join(" / ", validationErrors), errors = validationErrors }, jsonOptions, statusCode: 400);
+    }
 
     // UI で触った項目だけを studio.json に保存する (null は未変更 = 保存しない)
-    settingsStore.Update(data =>
+    try
     {
-        if (patch.Immediate is { } im)
+        settingsStore.Update(data =>
         {
-            if (im.CommentBatchSec is double batch) { data.CommentBatchSec = batch; }
-            if (im.FreetalkAfterSec is double freetalk) { data.FreetalkAfterSec = freetalk; }
-            if (im.FreetalkEnabled is bool enabled) { data.FreetalkEnabled = enabled; }
-            if (im.SpeakerId is int speakerId) { data.SpeakerId = speakerId; }
-            if (im.Paused is bool paused) { data.Paused = paused; }
-            // 実況の間隔設定。実行中の実況ループは待ち時間の計算ごとに studio.json を読み直すため
-            // ApplyImmediate のような push は不要 (保存だけで次の待ちから反映される)
-            if (im.CaptureIntervalSec is double captureInterval) { data.CaptureIntervalSec = captureInterval; }
-            if (im.CommentaryTimingMode is not null) { data.CommentaryTimingMode = CommentaryTiming.Normalize(im.CommentaryTimingMode); }
-            if (im.CommentaryAfterSpeechSec is double afterSpeech) { data.CommentaryAfterSpeechSec = afterSpeech; }
-        }
-        if (patch.NextSession is { } next)
-        {
-            if (next.Source is not null) { data.Source = next.Source; }
-            if (next.Target is not null) { data.Target = next.Target; }
-            if (next.OutputDevice is not null) { data.OutputDevice = next.OutputDevice; }
-            if (next.LlmProvider is not null) { data.LlmProvider = next.LlmProvider; }
-            if (next.LlmModel is not null) { data.LlmModel = next.LlmModel; }
-            if (next.PersonaDir is not null) { data.PersonaDir = next.PersonaDir; }
-        }
-    });
+            if (patch.Immediate is { } im)
+            {
+                if (im.CommentBatchSec is double batch) { data.CommentBatchSec = batch; }
+                if (im.FreetalkAfterSec is double freetalk) { data.FreetalkAfterSec = freetalk; }
+                if (im.FreetalkEnabled is bool enabled) { data.FreetalkEnabled = enabled; }
+                if (im.SpeakerId is int speakerId) { data.SpeakerId = speakerId; }
+                if (im.Paused is bool paused) { data.Paused = paused; }
+                // 実況の間隔設定。実行中の実況ループは待ち時間の計算ごとに studio.json を読み直すため
+                // ApplyImmediate のような push は不要 (保存だけで次の待ちから反映される)
+                if (im.CaptureIntervalSec is double captureInterval) { data.CaptureIntervalSec = captureInterval; }
+                if (im.CommentaryTimingMode is not null) { data.CommentaryTimingMode = CommentaryTiming.Normalize(im.CommentaryTimingMode); }
+                if (im.CommentaryAfterSpeechSec is double afterSpeech) { data.CommentaryAfterSpeechSec = afterSpeech; }
+            }
+            if (patch.NextSession is { } next)
+            {
+                if (next.Source is not null) { data.Source = next.Source; }
+                if (next.Target is not null) { data.Target = next.Target; }
+                if (next.OutputDevice is not null) { data.OutputDevice = next.OutputDevice; }
+                if (next.LlmProvider is not null) { data.LlmProvider = next.LlmProvider; }
+                if (next.LlmModel is not null) { data.LlmModel = next.LlmModel; }
+                if (next.PersonaDir is not null) { data.PersonaDir = next.PersonaDir; }
+            }
+        });
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Json(new { error = $"studio.json を保存できませんでした: {ex.Message}" }, jsonOptions, statusCode: 500);
+    }
 
     // 即時反映系は実行中セッションへも反映
     if (patch.Immediate is { } immediate)
     {
         liveHost.ApplyImmediate(immediate);
+        unifiedHost.ApplyImmediate(immediate);
     }
     return Results.Json(new { ok = true }, jsonOptions);
 });
@@ -377,6 +546,13 @@ app.MapGet("/api/events", async (HttpContext context) =>
     // 配信画面は過去ログを画面に出したくないので replay=0 で接続する
     bool replay = context.Request.Query["replay"] != "0";
 
+    if (!broker.CanSubscribe)
+    {
+        context.Response.StatusCode = 503;
+        await context.Response.WriteAsJsonAsync(new { error = $"SSE の同時接続数が上限 ({EventBroker.MaxSubscribers}) です。" });
+        return;
+    }
+
     try
     {
         await foreach (var sseEvent in broker.SubscribeAsync(context.RequestAborted, replay))
@@ -393,6 +569,14 @@ app.MapGet("/api/events", async (HttpContext context) =>
 
 // --- 起動 ---
 broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "info", $"Studio を起動しました: {listenUrl}"));
+if (settingsStore.LoadError is { } settingsError)
+{
+    broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "error", settingsError + " (次の保存前に原本を .corrupt-* に退避します)"));
+}
+foreach (string warning in settingsStore.LoadWarnings)
+{
+    broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "warn", warning));
+}
 Console.WriteLine($"AITuber Studio: {listenUrl} (Ctrl+C で終了)");
 
 if (args.Contains("--open"))
@@ -413,6 +597,7 @@ app.Lifetime.ApplicationStopping.Register(() =>
 {
     liveHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
     commentaryHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    unifiedHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
 });
 
 app.Run();
@@ -426,3 +611,6 @@ public sealed record CommentRequest(string? Author, string? Text);
 /// <summary>POST /api/commentary/start の body。</summary>
 /// <summary>Game はペルソナの knowledge/&lt;name&gt;.md を実況コンテキストに使う任意指定。</summary>
 public sealed record CommentaryStartRequest(string? Window, string? Game);
+
+/// <summary>POST /api/unified/start の body。Window が空ならコメントのみ。Avatar=false で表情連携を無効化。</summary>
+public sealed record UnifiedStartRequest(string? Source, string? Target, string? Window, string? Game, bool? Avatar);

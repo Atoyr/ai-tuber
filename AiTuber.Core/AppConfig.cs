@@ -10,6 +10,7 @@ public record AppConfig
     /// <summary>ペルソナパッケージのディレクトリ (環境変数 PERSONA_DIR。契約は docs/persona-architecture.md)</summary>
     public string PersonaDir { get; init; } = "personas/default";
     public string DataDir { get; init; } = "data";
+    public MemoryPolicy Memory { get; init; } = new();
 
     /// <summary>ペルソナごとのメモリ保存先 (slug は persona.json から)</summary>
     public string MemoryPathFor(string slug) => Path.Combine(DataDir, slug, "memory.json");
@@ -59,7 +60,7 @@ public record AppConfig
     public string OutputDeviceName { get; init; } = "CABLE Input";
 
     /// <summary>
-    /// 感情タグ (character.md 参照) → VOICEVOX スタイルID のマッピング (Phase H)。
+    /// 感情タグ (モード指示 参照) → VOICEVOX スタイルID のマッピング (Phase H)。
     /// 既定は speaker 3 (ずんだもん) のスタイル。タグ無し・未知タグは <see cref="SpeakerId"/> にフォールバック。
     /// 環境変数 VOICEVOX_EMOTION_STYLES で "joy=1,sad=22" 形式の上書きが可能。
     /// </summary>
@@ -80,6 +81,18 @@ public record AppConfig
 
     /// <summary>ストリーミング (文単位合成 + 2キューTTS) を使うか。false で従来の一括生成。</summary>
     public bool UseStreaming { get; init; } = true;
+
+    /// <summary>
+    /// 低遅延発話 (環境変数 LIVE_LOW_LATENCY_SPEECH=1)。既定 false = 応答全体を審査してから発話する安全優先モード。
+    /// true にすると確定した文から順に発話するため、**既に流れた音声は撤回できず**、文をまたぐ違反は検出できない。
+    /// </summary>
+    public bool LowLatencySpeech { get; init; }
+
+    /// <summary>
+    /// LLM に画像を送ってよいか (環境変数 LLM_VISION、既定 1)。画像非対応のモデルを使うときは 0 にする。
+    /// 0 の場合、統合セッションは画面実況を行わずコメントのみで続行する。
+    /// </summary>
+    public bool LlmVision { get; init; } = true;
 
     // --- YouTube Live ---
     public string YouTubeVideoId { get; init; } = "";
@@ -171,6 +184,18 @@ public record AppConfig
         return new AppConfig
         {
             PersonaDir = Env("PERSONA_DIR", "personas/default"),
+            Memory = new MemoryPolicy
+            {
+                RetentionDays = EnvInt("MEMORY_RETENTION_DAYS", 90),
+                BackupRetentionDays = EnvInt("MEMORY_BACKUP_RETENTION_DAYS", 7),
+                SnapshotIntervalHours = EnvInt("MEMORY_SNAPSHOT_INTERVAL_HOURS", 0),
+                ViewerMemoryEnabled = Env("VIEWER_MEMORY_ENABLED", "0") == "1",
+                ViewerNotice = Env("VIEWER_MEMORY_NOTICE", ""),
+                ViewerDeletionInstructions = Env("VIEWER_MEMORY_DELETION", ""),
+                EncryptionEnabled = Env("MEMORY_DB_ENCRYPTION", "0") == "1",
+                KeyFile = Env("MEMORY_DB_KEY_FILE", "") is { Length: > 0 } keyFile ? keyFile : null,
+                DatabaseKey = Env("MEMORY_DB_KEY", "") is { Length: > 0 } keyHex ? MemoryDatabaseKey.FromHex(keyHex) : null,
+            },
             LlmProvider = Env("LLM_PROVIDER", "claude"),
             AnthropicApiKey = Env("ANTHROPIC_API_KEY", ""),
             ClaudeModel = Env("CLAUDE_MODEL", "claude-sonnet-4-6"),
@@ -187,6 +212,8 @@ public record AppConfig
             YouTubeApiKey = Env("YOUTUBE_API_KEY", ""),
             GameWindowTitle = Env("WINDOW_TITLE_FRAGMENT", ""),
             CaptureMethod = Env("CAPTURE_METHOD", "wgc"),
+            LowLatencySpeech = Env("LIVE_LOW_LATENCY_SPEECH", "0") == "1",
+            LlmVision = Env("LLM_VISION", "1") != "0",
             CaptureIntervalSec = EnvInt("CAPTURE_INTERVAL_SEC", 12),
             CommentaryMaxTokens = EnvInt("COMMENTARY_MAX_TOKENS", 500),
             GameKnowledge = Env("GAME_KNOWLEDGE", ""),

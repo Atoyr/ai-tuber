@@ -16,15 +16,17 @@ public class TweetGenerator
     private readonly SharedMemory _memory;
     private readonly int _maxLength;
     private readonly int _maxAttempts;
+    private readonly string? _topic;
 
     public TweetGenerator(Persona persona, ModerationFilter filter, SharedMemory memory,
-                          int maxLength = 140, int maxAttempts = 3)
+                          int maxLength = 140, int maxAttempts = 3, string? topic = null)
     {
         _persona = persona ?? throw new ArgumentNullException(nameof(persona));
         _filter = filter ?? throw new ArgumentNullException(nameof(filter));
         _memory = memory ?? throw new ArgumentNullException(nameof(memory));
         _maxLength = maxLength;
         _maxAttempts = maxAttempts;
+        _topic = topic;
     }
 
     /// <summary>生成に成功したツイート本文、または全試行が失敗した場合は null</summary>
@@ -33,10 +35,11 @@ public class TweetGenerator
         for (int attempt = 0; attempt < _maxAttempts; attempt++)
         {
             // Python版と同様、毎回メモリを読み直してコンテキストと重複判定に使う
-            MemoryData memory = _memory.Load();
+            var context = _memory.ForTopic(MemoryAudience.Tweet, _topic);
+            MemoryData memory = context.History;
             var messages = new List<ChatMessage>
             {
-                new("user", TweetMessages.BuildContext(memory, now)),
+                new("user", TweetMessages.BuildContext(memory, now) + context.ReferencePrompt),
             };
 
             string raw = await _persona.GenerateAsync(messages, maxTokens: 300, ct);
@@ -53,9 +56,10 @@ public class TweetGenerator
                 Console.WriteLine($"[retry] {_maxLength}字超過: {TweetMessages.CountLength(text)}字");
                 continue;
             }
-            if (!_filter.IsSafe(text))
+            ModerationResult verdict = _filter.Check(text, ModerationPurpose.Tweet);
+            if (!verdict.Allowed)
             {
-                Console.WriteLine($"[retry] フィルタに掛かった: {text}");
+                Console.WriteLine($"[retry] フィルタに掛かった ({verdict.Reason}): {text}");
                 continue;
             }
             if (memory.RecentTweets.Contains(text))

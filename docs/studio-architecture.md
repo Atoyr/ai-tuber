@@ -35,8 +35,13 @@ VOICEVOX / PuruPuruPNGTuber の起動** を行えるようにする。
 - フロントエンドは `Studio/wwwroot/` の **素の HTML + CSS + JS(ビルド不要・外部ライブラリ不要)**。
   リアルタイム更新は Server-Sent Events(`EventSource`)を使い、SignalR 等のクライアントJSを持ち込まない。
   このリポジトリに node ツールチェーンを増やさない(Nuxt は ai-tuber-blogs 側だけ)
-- 待ち受けは **`http://127.0.0.1:5100` 固定(localhost のみ)**。認証なし。LAN には公開しない。
+- 待ち受けは **`http://127.0.0.1:5100` 固定(localhost のみ)**。LAN には公開しない。
   ポートは環境変数 `STUDIO_PORT` で変更可
+- 操作保護(`StudioRequestGuard`): 全要求で Host(127.0.0.1 / localhost / [::1] + ポート)と Origin を許可リストで検証し、
+  状態を変える要求(POST/PUT 等)は起動ごとのランダムな操作トークン(`X-Studio-Token`)を必須にする。
+  トークンは同一オリジンの `GET /api/session` でだけ取得でき、UI(app.js)が自動で付与する
+- 配信と実況の開始は `SessionCoordinator` が原子的に排他し(409)、別プロセスの Live / GameCommentary CLI とも
+  `data/locks/speech.lock` で音声出力を排他する
 
 起動:
 
@@ -151,6 +156,10 @@ PUT  /api/settings           → 変更項目のみ受け取り studio.json 更�
 GET  /api/devices            → 出力デバイス名の一覧
 GET  /api/events             → SSE。LiveEvent と AppLauncher の状態変化を JSON で流す
                                (?replay=0 で接続直後のリプレイを行わない = 配信画面用)
+GET  /api/observability     → 直近の配信・統合・実況セッションの見出しと観測値 (遅延・沈黙・審査・失敗・破棄。evaluation.md)
+                               /api/status にも observability.{live,unified,commentary} として要約を含める。視聴者情報・認証情報・パスは含めない
+                               /api/status の live / commentary / unified には llmUsage (プロバイダ報告のトークン使用量の累計。
+                               supported=false は「使用量を通知しないクライアント」で 0 ではない) も含める
 GET  /overlay                → 配信画面 (OBS ブラウザソース用オーバーレイ)
 GET  /api/overlay/config     → { avatarUrl, overlayUrl }。avatarUrl は PuruPuru の OBS モード URL
 ```
@@ -262,6 +271,35 @@ OBS ブラウザソース  http://127.0.0.1:5100/overlay   (1920x1080)
   例えば PuruPuru を OBS の別ソースとして置きたい場合は `?avatar=0` で字幕とコメントだけのオーバーレイになる
 - 本体 UI の起動パネルから「プレビュー」「URLをコピー」で開ける
 
+## 統合セッション(コメント + 画面。TODO.md 第3段階)
+
+配信 (コメントのみ) と実況 (画面のみ) を同時に起動する代わりに、`UnifiedSessionHost` が `Live/Unified/UnifiedSession` を実行する。
+コメントと画面は並行収集し、話題選択 (`TopicSelector`) → 生成 → 全文審査 → 合成・再生を 1 本のループで直列化するため音声は重ならない。
+発話資源リース `unified` で配信・実況・別プロセスと排他する (409)。既存の配信パネル・実況パネルはそのまま使える。
+
+```
+POST /api/unified/start  → body: { source: "manual"|"twitch"|"youtube", target?, window?: "<タイトル片>" (空ならコメントのみ),
+                                   game?: "<知識名>", avatar?: true|false (表情連携。既定 true) }
+POST /api/unified/stop   → 配信メモ保存まで行って停止
+POST /api/live/comment   → 統合セッション実行中はそちらへ注入
+GET  /api/status         → unified: { state, source, window, avatar{state,adapter,detail,expression}, screenStatus,
+                                     pendingComments, expiredComments, duplicateComments, droppedComments, turns, llmCalls, llmErrors }
+```
+
+SSE の追加イベント (統合セッションのみ):
+
+| event | data | 用途 |
+|---|---|---|
+| `topic` | `{turnId, kind, eventIds, reason}` | 選んだ話題と理由 (Comments / Screen / FreeTalk) |
+| `subtitle` | `{utteranceId, segment, text, emotion}` | **実際に再生を開始した文**。配信画面はこれで字幕を出す |
+| `subtitle-end` | `{utteranceId, segment, outcome}` | completed / cancelled / failed。配信画面は字幕を消す |
+| `turn` | `{turnId, kind, status, text, detail}` | spoken / partial / rejected / failed / timeout / empty |
+| `avatar` | `{state, adapter, detail, expression}` | 表情連携の状態 |
+
+統合セッションの `reply` / `commentary` には `synced: true` が付き、配信画面は字幕にしない (二重表示防止。会話ログには出る)。
+アバターは `IAvatarAdapter` 経由で、PuruPuru には表情を切り替える API が無いため neutral 固定と表示する (`PuruPuruAvatarAdapter`)。
+画像非対応のモデルは `LLM_VISION=0` で画面実況を止め、コメントのみで続行する。
+
 ## テスト方針
 
 - `LiveSession` 抽出はリファクタリングなので、既存の Live.Tests を壊さないこと +
@@ -286,3 +324,16 @@ OBS ブラウザソース  http://127.0.0.1:5100/overlay   (1920x1080)
 - 配信ログのファイル永続化とセッション履歴の閲覧
 - 会話履歴(LLM に渡す 12 ターン)の中身の可視化・手動編集
 - 視聴者プロフィール(ロードマップ Phase 4)の閲覧 UI
+
+
+### 第2段階の共通起動処理 (2026-12-08)
+
+CLI / Studio は `ActivityRuntime` を通して schema v1 の soul.md (旧 character.md 互換) を開始時にロードする。
+Studio は `StudioActivityRuntime` で personaDir / provider の明示値を先に選択し、その人格の設定へ UI の明示値を重ねる。
+LLM のモデル未指定時は、選択した provider のモデルを使う。
+`SessionDependencies` で LLM・コメントソース・音声・キャプチャを注入し、ホストの同時開始・二重停止・途中失敗・故障後再開始をテストする。
+モード指示と人格ファイルの変更は次回開始から反映。Live の話者 ID と実況の待ち時間は即時反映し、実況の話者 ID は次回開始から反映する。
+
+ブラウザの回帰確認は `dotnet build Studio/Medoz.Studio.csproj` の後、Playwright を一時ディレクトリなどに用意し、その node_modules を NODE_PATH に指定して `node Studio.Tests/browser-smoke.cjs` を実行する。
+既定はインストール済み Chrome のヘッドレス実行。`STUDIO_SMOKE_BROWSER` で Playwright の channel を変更できる。
+一時データ・キー未設定の子プロセスを使い、設定保存・操作保護・エラー復元・合成 SSE の overlay を検査し、JSON 結果と画面画像を一時ディレクトリに保存する。OBS と実音声の確認は含めない。

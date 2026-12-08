@@ -58,7 +58,14 @@ public class AudioPlayer : IDisposable
     /// <summary>
     /// wav バイト列を再生し、再生完了まで待機する。
     /// </summary>
-    public async Task PlayWavAsync(byte[] wavData, CancellationToken cancellationToken = default)
+    public Task PlayWavAsync(byte[] wavData, CancellationToken cancellationToken = default)
+        => PlayWavAsync(wavData, onStarted: null, cancellationToken);
+
+    /// <summary>
+    /// wav バイト列を再生し、再生完了まで待機する。<paramref name="onStarted"/> は出力デバイスの初期化が済み
+    /// 再生を開始した直後に呼ぶ (字幕・表情を実際の再生開始に合わせるため)。
+    /// </summary>
+    public async Task PlayWavAsync(byte[] wavData, Action? onStarted, CancellationToken cancellationToken = default)
     {
         if (wavData is null || wavData.Length == 0)
         {
@@ -82,8 +89,10 @@ public class AudioPlayer : IDisposable
             }
         };
 
+        cancellationToken.ThrowIfCancellationRequested();
         output.Init(reader);
         output.Play();
+        onStarted?.Invoke();
 
         using (cancellationToken.Register(() => output.Stop()))
         {

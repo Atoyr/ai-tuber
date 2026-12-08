@@ -106,12 +106,20 @@ dotnet run --project Studio -- --open  # 既定ブラウザを自動で開く
 - CLI(`dotnet run --project Live -- --console`)は studio.json を読みません(従来どおり)
 - studio.json を消せば UI での変更をすべてリセットできます
 
+## 運用状態パネル(観測値)
+
+直近の配信・統合セッションの初回発話までの時間・応答遅延・最長沈黙・繰り返し候補・審査不許可・期限切れ・失敗・
+コメント破棄件数を表示します(実行中は5秒ごとに更新)。視聴者の名前・本文は表示も記録もしません。
+`SESSION_RECORD=1` で起動すると評価用の記録を `data/<slug>/sessions/` に保存し、配信後に
+`dotnet run --project Evaluate -- --report <記録>` で評価記録の下書きを作れます(詳細は [evaluation.md](evaluation.md))。
+
 ## API から操作する(curl / AI 検証用)
 
 UI と同じ操作を HTTP で行えます。Claude Code などによる配信状態の確認にも使えます。
 
 ```
 curl http://127.0.0.1:5100/api/status                 # 各アプリ・配信の状態
+curl http://127.0.0.1:5100/api/observability          # 直近セッションの観測値 (遅延・沈黙・審査・失敗)
 curl http://127.0.0.1:5100/api/settings               # 実効設定 (シークレットは set/unset のみ)
 curl http://127.0.0.1:5100/api/devices                # 出力デバイス一覧
 curl http://127.0.0.1:5100/api/events                 # SSE (直近200件リプレイ + 追記)

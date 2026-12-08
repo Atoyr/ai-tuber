@@ -3,14 +3,19 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Net.Http.Headers;
 using OpenAI.Chat;
+using System.ClientModel;
+using System.ClientModel.Primitives;
 // Medoz.MultiLLMClient.ChatMessage (IChatClient.cs) との名前衝突を回避する
 using OpenAIChatMessage = OpenAI.Chat.ChatMessage;
 
 
 namespace Medoz.MultiLLMClient;
 
-public class OpenAIClient : ILLMClient, IChatClient
+public class OpenAIClient : ILLMClient, IChatClient, ILlmUsageReporter
 {
+    /// <inheritdoc />
+    public event Action<LlmUsage>? UsageReported;
+
     private readonly string _apiKey;
     private string _model { get; set; }
     private ChatClient? _client;
@@ -18,11 +23,11 @@ public class OpenAIClient : ILLMClient, IChatClient
     private readonly HttpClient _httpClient;
     private readonly string _apiEndpoint = "https://api.openai.com/v1/models";
 
-    public OpenAIClient(string apiKey, string model = "gpt-4o")
+    public OpenAIClient(string apiKey, string model = "gpt-4o", HttpClient? httpClient = null)
     {
         _apiKey = apiKey;
         _model = model;
-        _httpClient = new HttpClient();
+        _httpClient = httpClient ?? new HttpClient();
         _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
     }
 
@@ -33,7 +38,12 @@ public class OpenAIClient : ILLMClient, IChatClient
     }
 
     private ChatClient GetClient()
-        => _client ??= new ChatClient(model: _model, apiKey: _apiKey);
+        => _client ??= new ChatClient(_model, new ApiKeyCredential(_apiKey), new global::OpenAI.OpenAIClientOptions
+        {
+            Transport = new HttpClientPipelineTransport(_httpClient),
+            // The SDK otherwise retries 429/5xx internally, violating the provider contract and turn budget.
+            RetryPolicy = new ClientRetryPolicy(maxRetries: 0),
+        });
 
     /// <summary>system + 会話履歴を OpenAI のメッセージ列に変換する</summary>
     private static OpenAIChatMessage[] BuildMessages(string system, IReadOnlyList<ChatMessage> messages)
@@ -56,6 +66,7 @@ public class OpenAIClient : ILLMClient, IChatClient
 
         var options = new ChatCompletionOptions { MaxOutputTokenCount = maxTokens };
         var response = await GetClient().CompleteChatAsync(BuildMessages(system, messages), options, ct);
+        Report(response.Value.Usage, LlmOperation.Chat, completed: true);
         return string.Concat(response.Value.Content.Select(part => part.Text));
     }
 
@@ -78,6 +89,7 @@ public class OpenAIClient : ILLMClient, IChatClient
 
         var options = new ChatCompletionOptions { MaxOutputTokenCount = maxTokens };
         var response = await GetClient().CompleteChatAsync(chatMessages, options, ct);
+        Report(response.Value.Usage, LlmOperation.Vision, completed: true);
         return string.Concat(response.Value.Content.Select(part => part.Text));
     }
 
@@ -91,24 +103,49 @@ public class OpenAIClient : ILLMClient, IChatClient
         var options = new ChatCompletionOptions { MaxOutputTokenCount = maxTokens };
         var updates = GetClient().CompleteChatStreamingAsync(BuildMessages(system, messages), options, ct);
 
-        await foreach (var update in updates.WithCancellation(ct))
+        // SDK はストリーミング要求に stream_options.include_usage を付け、最後のチャンクで usage を返す
+        ChatTokenUsage? usage = null;
+        bool completed = false;
+        try
         {
-            foreach (var part in update.ContentUpdate)
+            await foreach (var update in updates.WithCancellation(ct))
             {
-                if (!string.IsNullOrEmpty(part.Text))
+                if (update.Usage is not null)
                 {
-                    yield return part.Text;
+                    usage = update.Usage;
                 }
+                foreach (var part in update.ContentUpdate)
+                {
+                    if (!string.IsNullOrEmpty(part.Text))
+                    {
+                        yield return part.Text;
+                    }
+                }
+            }
+            completed = true;
+        }
+        finally
+        {
+            // 終端まで読めたのに usage が無い (stream_options 非対応の互換サーバ等) 場合は「使用量なし」として通知
+            if (usage is not null || completed)
+            {
+                Report(usage, LlmOperation.Stream, completed);
             }
         }
     }
 
+    private void Report(ChatTokenUsage? usage, LlmOperation operation, bool completed)
+        => LlmUsageNotifier.Raise(UsageReported, usage is null
+            ? new LlmUsage("openai", _model, operation, null, null, Completed: completed)
+            : new LlmUsage("openai", _model, operation,
+                usage.InputTokenCount, usage.OutputTokenCount,
+                usage.InputTokenDetails?.CachedTokenCount,
+                usage.OutputTokenDetails?.ReasoningTokenCount,
+                completed));
+
     public async Task<string> GenerateTextAsync(string systemPrompt, string userPrompt)
     {
-        if (_client == null)
-        {
-            _client = new ChatClient(model: _model, apiKey: _apiKey);
-        }
+        var client = GetClient();
 
         var messages = new OpenAIChatMessage[]
         {
@@ -116,8 +153,9 @@ public class OpenAIClient : ILLMClient, IChatClient
             OpenAIChatMessage.CreateUserMessage(userPrompt)
         };
 
-        var response = await _client.CompleteChatAsync(messages);
+        var response = await client.CompleteChatAsync(messages);
         var completion = response.Value;
+        Report(completion.Usage, LlmOperation.Text, completed: true);
         var message = completion.Content[0];
         return message.Text;
     }

@@ -8,7 +8,7 @@ Python版(`reference/python_v2/`)で全機能のプロトタイプが動作確�
 ## 全体アーキテクチャ
 
 ```
-              $PERSONA_DIR/character.md(共通人格 = キャラの魂)
+              $PERSONA_DIR/soul.md(共通人格 = キャラの魂)
                           │
           ┌───────────────┼────────────────┐
    live_system.md         │          tweet_system.md
@@ -27,7 +27,7 @@ Python版(`reference/python_v2/`)で全機能のプロトタイプが動作確�
 
 | Python v2 | C# | 実現方法 |
 |---|---|---|
-| `core/persona.py` | `AiTuber.Core/Persona.cs` | character.md + モード別mdを結合してsystemプロンプト化 |
+| `core/persona.py` | `AiTuber.Core/Persona.cs` | soul.md + モード別mdを結合してsystemプロンプト化 |
 | `core/memory.py` | `AiTuber.Core/SharedMemory.cs` | `System.Text.Json`。`data/memory.json` |
 | `config.py` の BANNED_WORDS | `AiTuber.Core/ModerationFilter.cs` | 全モード共通 |
 | anthropic SDK | 既存 `MultiLLMClient.ClaudeClient` を拡張 | 履歴・Vision・streaming 対応 |

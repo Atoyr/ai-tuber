@@ -15,7 +15,7 @@ Claude(または Gemini / OpenAI)を頭脳とする AITuber を動かすため�
 コメント / ゲーム画面
         │
         ▼
-   Claude(人格 = $PERSONA_DIR/character.md)
+   Claude(人格 = $PERSONA_DIR/soul.md)
         │  ← 応答テキスト(+ 感情タグ [fun] など)
         ▼
    VOICEVOX(音声合成 / http://127.0.0.1:50021)
@@ -44,6 +44,8 @@ Claude(または Gemini / OpenAI)を頭脳とする AITuber を動かすため�
 | ゲーム実況 | `GameCommentary` | ウィンドウキャプチャ → Vision 実況 | 実装済み |
 | 手動投稿 | `PostX` | コンソール入力を X に投稿 | 実装済み |
 | 初期セットアップ | `Setup` | 環境変数を GUI で設定(WPF) | 実装済み |
+| 配信の評価 | `Evaluate` | 記録から観測値・評価記録の下書き・比較を作る([evaluation.md](evaluation.md)) | 実装済み(実配信での利用は未実施) |
+| 記憶の保守 | `MemoryTool` | 現行 SQLite の検証済みスナップショット・一覧・状態・新規ディレクトリへの隔離復旧 ([memory-operations.md](memory-operations.md)) | ローカル実装/検証済み(本番復旧訓練は未実施) |
 
 ---
 
@@ -153,7 +155,9 @@ dotnet run --project Setup
 | `WINDOW_TITLE_FRAGMENT` | (空) | 任意 | ゲーム実況の対象ウィンドウタイトル(部分一致) |
 | `GAME_KNOWLEDGE` | (空) | 任意 | ゲーム実況に使う知識名。ペルソナの `knowledge/<名前>.md` をシステムプロンプトに結合 |
 | `COMMENTARY_MAX_TOKENS` | `500` | 任意 | 実況 1 回の生成 maxTokens(小さすぎると実況が途切れる) |
-| `CHARACTER_NAME` | persona.json の `name` | 任意 | コンソールログに表示するキャラ名の上書き(人格そのものではない。人格は `$PERSONA_DIR/character.md`) |
+| `SESSION_RECORD` | `0` | 任意 | `1` で Live / Studio の配信を評価用に `data/<slug>/sessions/` へ記録(視聴者の名前・本文は記録しない。[evaluation.md](evaluation.md)) |
+| `SESSION_RECORD_RETENTION_DAYS` | `30` | 任意 | 評価用記録の保持日数(`Evaluate -- --purge --apply` で削除。自動削除はしない) |
+| `CHARACTER_NAME` | persona.json の `name` | 任意 | コンソールログに表示するキャラ名の上書き(人格そのものではない。人格は `$PERSONA_DIR/soul.md`) |
 
 ### 3.6 設定例(PowerShell)
 
@@ -351,7 +355,7 @@ dotnet run --project GameCommentary -- --window "Minecraft" --game minecraft
 
 ## 5. 感情タグとスタイル切替
 
-配信・ゲーム実況の音声モードでは、キャラクターが発話の**先頭に感情タグを 1 つ**付けます(`$PERSONA_DIR/character.md` で定義)。タグは読み上げられず、VOICEVOX のスタイル(声色)切り替えに使われます。本文はタグの後に続きます。
+配信・ゲーム実況の音声モードでは、キャラクターが発話の**先頭に感情タグを 1 つ**付けます(live_system.md / game_system.md で定義)。タグは読み上げられず、VOICEVOX のスタイル(声色)切り替えに使われます。本文はタグの後に続きます。
 
 ### タグ一覧と既定スタイル ID
 
@@ -392,13 +396,13 @@ $env:VOICEVOX_EMOTION_STYLES = "joy=1,sad=22,angry=7"
 | ファイル | 役割 |
 |---|---|
 | `persona.json` | マニフェスト(表示名・slug・VOICEVOX 話者ID・感情スタイル・追加禁止ワード) |
-| `character.md` | **共通人格 = キャラの魂**(名前・一人称・口調・性格・生活背景・感情タグ規約・禁止事項)。すべてのモードで読み込まれる唯一の真実 |
+| `soul.md` | **共通人格 = キャラの魂**(名前・一人称・口調・性格・生活背景・価値観・禁止事項)。すべてのモードで読み込まれる唯一の真実 |
 | `live_system.md` | 配信モード専用の指示(2〜3 文で返す、記号を使わない、複数コメントから 1 つ選ぶ、感情タグを先頭に付ける等) |
 | `tweet_system.md` | ツイートモード専用の指示(生活感の出し方、140 字以内、JSON 形式で出力する等) |
 | `game_system.md` | ゲーム実況モード専用の指示(画面を見て 3〜5 文で実況、繰り返し回避等) |
 | `knowledge/<名前>.md` | ゲーム知識(任意)。`--game <名前>` / `GAME_KNOWLEDGE` で実況コンテキストに結合 |
 
-各モードは「character.md + そのモードの system md」を結合してシステムプロンプトにします。口調や設定を変えたいときは `character.md` を、モードごとの振る舞いを変えたいときは各 system md を編集してください。別人格に切り替えるときは `PERSONA_DIR` を別のペルソナディレクトリに向けます。
+各モードは「エンジン共通ルール + soul.md + そのモードの system md」を結合してシステムプロンプトにします。口調や設定を変えたいときは `soul.md` を、モードごとの振る舞いを変えたいときは各 system md を編集してください。別人格に切り替えるときは `PERSONA_DIR` を別のペルソナディレクトリに向けます。
 
 `CHARACTER_NAME` 環境変数はコンソールログの表示名を変えるだけで、人格には影響しません。
 

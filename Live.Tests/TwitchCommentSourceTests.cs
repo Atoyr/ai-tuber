@@ -42,6 +42,63 @@ public class TwitchCommentSourceTests
     }
 
     [Fact]
+    public void TryParseComment_KeepsMessageIdAndSentTime_ForDeduplication()
+    {
+        string line = "@display-name=Foo;id=b34ccfc7-4977-403a-8a94-33c6bac34fb8;tmi-sent-ts=1700000000123 " +
+                      ":foo!foo@foo.tmi.twitch.tv PRIVMSG #chan :やあ";
+
+        Assert.True(TwitchCommentSource.TryParseComment(line, out var comment));
+        Assert.Equal("twitch:b34ccfc7-4977-403a-8a94-33c6bac34fb8", comment.Id);
+        Assert.Equal("twitch", comment.Source);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000123), comment.SentAt);
+        // 長さ制限・無害化をしてもメタデータは保持される
+        Assert.Equal(comment.Id, CommentLimits.Normalize(comment)!.Id);
+    }
+
+    [Fact]
+    public async Task Reconnect_RaisesPossibleGapNotice()
+    {
+        int connects = 0;
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<CommentSourceNotice>();
+        using var cts = new CancellationTokenSource();
+        var source = new TwitchCommentSource("chan", _ =>
+        {
+            // 1回目はすぐ EOF (切断)。2回目で再接続を確認したら止める
+            if (Interlocked.Increment(ref connects) >= 2) { cts.CancelAfter(50); }
+            return new DuplexStream(new MemoryStream());
+        });
+        source.Notice += notices.Enqueue;
+        source.Start(cts.Token);
+        await WaitUntil(() => notices.Any(n => n.PossibleGap && n.Message.Contains("再接続")), TimeSpan.FromSeconds(15));
+
+        Assert.Contains(notices, n => n.Level == "info" && n.Message.Contains("参加"));
+        Assert.Contains(notices, n => n.PossibleGap && n.Level == "warn");
+        cts.Cancel();
+        source.Dispose();
+    }
+
+    private static async Task WaitUntil(Func<bool> condition, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        while (!condition()) { await Task.Delay(20, cts.Token); }
+    }
+
+    /// <summary>読み取りは EOF、書き込みは捨てるストリーム (切断の再現用)。</summary>
+    private sealed class DuplexStream(Stream read) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => read.Read(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+    }
+
+    [Fact]
     public void TryParseComment_FallsBackToLogin_WhenNoTags()
     {
         // CAP tags が無い場合 (display-name タグ無し) は login 名を著者にする

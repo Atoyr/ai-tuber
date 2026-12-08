@@ -15,6 +15,7 @@
       <span class="badge state-unknown" id="badge-purupuru" title="">PuruPuru: -</span>
       <span class="badge state-unknown" id="badge-live" title="">Live: -</span>
       <span class="badge state-unknown" id="badge-commentary" title="">実況: -</span>
+      <span class="badge state-unknown" id="badge-unified" title="">統合: -</span>
     </div>
   </div>
   <div class="header-right">
@@ -34,8 +35,8 @@
       </div>
       <div class="log-timeline" id="log-timeline"></div>
       <form class="comment-form" id="comment-form">
-        <input type="text" id="comment-author" placeholder="author" value="テスト" autocomplete="off">
-        <input type="text" id="comment-text" placeholder="コメントを入力..." autocomplete="off">
+        <input type="text" id="comment-author" placeholder="author" value="テスト" autocomplete="off" maxlength="40">
+        <input type="text" id="comment-text" placeholder="コメントを入力..." autocomplete="off" maxlength="200">
         <button type="submit">送信</button>
       </form>
     </div>
@@ -113,16 +114,60 @@
     </div>
 
     <div class="panel">
+      <h2>統合セッション (コメント + 画面)</h2>
+      <p class="hint">コメントと画面を1つの発話経路で扱います (音声は重なりません)。配信・実況とは同時に動きません。</p>
+      <div class="field-row">
+        <label for="unified-source">ソース</label>
+        <select id="unified-source">
+          <option value="manual">manual</option>
+          <option value="twitch">twitch</option>
+          <option value="youtube">youtube</option>
+        </select>
+      </div>
+      <div class="field-row" id="unified-target-row">
+        <label for="unified-target">target</label>
+        <input type="text" id="unified-target" placeholder="チャンネル名 / videoId">
+      </div>
+      <div class="field-row">
+        <label for="unified-window">画面</label>
+        <select id="unified-window"></select>
+      </div>
+      <div class="field-row">
+        <label for="unified-game">ゲーム知識</label>
+        <input type="text" id="unified-game" placeholder="knowledge/<名前>.md の名前 (任意)" />
+      </div>
+      <div class="field-row">
+        <label for="unified-avatar">表情連携</label>
+        <input type="checkbox" id="unified-avatar" checked>
+      </div>
+      <div class="live-actions">
+        <button type="button" id="unified-start-btn" class="btn btn-primary">統合開始</button>
+        <button type="button" id="unified-stop-btn" class="btn btn-danger">統合停止</button>
+      </div>
+      <div class="live-info" id="unified-info"></div>
+      <div class="live-info" id="unified-avatar-info"></div>
+    </div>
+
+    <div class="panel" id="observability-panel">
+      <h2>運用状態 (観測値)</h2>
+      <p class="hint">直近の配信・統合セッションの遅延・沈黙・審査・失敗・破棄。視聴者の名前・本文は表示/記録しません。評価用の記録ファイルは SESSION_RECORD=1 のときだけ保存します (Evaluate で評価記録を作成)。</p>
+      <div class="live-info" id="observability-live"></div>
+      <div class="live-info" id="observability-unified"></div>
+      <div class="live-info" id="observability-commentary"></div>
+    </div>
+
+    <div class="panel">
       <h2>設定パネル</h2>
 
       <h3 class="settings-group-title">即時反映 <span class="tag-immediate">即時反映</span></h3>
+      <p class="secrets-note">話者 ID の即時反映は Live が対象です。実況の話者 ID は次回開始時に反映します。</p>
       <div class="field-row">
         <label for="setting-freetalk-after-sec">フリートーク秒数</label>
-        <input type="number" id="setting-freetalk-after-sec" min="1" step="1">
+        <input type="number" id="setting-freetalk-after-sec" min="5" max="3600" step="1">
       </div>
       <div class="field-row">
         <label for="setting-comment-batch-sec">コメントバッチ秒数</label>
-        <input type="number" id="setting-comment-batch-sec" min="1" step="1">
+        <input type="number" id="setting-comment-batch-sec" min="1" max="60" step="1">
       </div>
       <div class="field-row checkbox-row">
         <label for="setting-freetalk-enabled">フリートークON/OFF</label>
@@ -171,6 +216,7 @@
         <label for="setting-persona-dir">PERSONA_DIR</label>
         <input type="text" id="setting-persona-dir">
       </div>
+      <p class="secrets-note">人格の正本は soul.md です。人格・モード指示のファイル変更は次回開始時に反映します。</p>
 
       <h3 class="settings-group-title">シークレット</h3>
       <div class="secrets-list" id="secrets-list"></div>
@@ -179,6 +225,7 @@
   </section>
 </main>
 
+<p><a href="/memory.html">記憶の確認・修正・削除</a></p>
 <script src="app.js"></script>
 </body>
 </html>

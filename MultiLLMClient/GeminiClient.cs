@@ -4,8 +4,11 @@ using System.Text.Json;
 
 namespace Medoz.MultiLLMClient;
 
-public class GeminiClient : ILLMClient, IChatClient
+public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
 {
+    /// <inheritdoc />
+    public event Action<LlmUsage>? UsageReported;
+
     private readonly string _apiKey;
 
     private string _model { get;set;}
@@ -83,6 +86,8 @@ public class GeminiClient : ILLMClient, IChatClient
             var responseJson = await response.Content.ReadAsStringAsync();
             using JsonDocument doc = JsonDocument.Parse(responseJson);
 
+            ReportUsage(doc.RootElement, LlmOperation.Text, completed: true);
+
             // Extract generated text from response
             var candidatesElement = doc.RootElement.GetProperty("candidates")[0];
             var contentElement = candidatesElement.GetProperty("content");
@@ -131,7 +136,10 @@ public class GeminiClient : ILLMClient, IChatClient
 
             var responseJson = await response.Content.ReadAsStringAsync(ct);
             using JsonDocument doc = JsonDocument.Parse(responseJson);
-            return ExtractText(doc.RootElement);
+            // 安全性ブロック等で本文を返さない応答も課金対象になり得るため、本文の検査より先に通知する
+            ReportUsage(doc.RootElement, LlmOperation.Chat, completed: true);
+            string text = ExtractText(doc.RootElement);
+            return text;
         }
         catch (HttpRequestException ex)
         {
@@ -172,7 +180,10 @@ public class GeminiClient : ILLMClient, IChatClient
 
             var responseJson = await response.Content.ReadAsStringAsync(ct);
             using JsonDocument doc = JsonDocument.Parse(responseJson);
-            return ExtractText(doc.RootElement);
+            // 安全性ブロック等で本文を返さない応答も課金対象になり得るため、本文の検査より先に通知する
+            ReportUsage(doc.RootElement, LlmOperation.Vision, completed: true);
+            string generated = ExtractText(doc.RootElement);
+            return generated;
         }
         catch (HttpRequestException ex)
         {
@@ -210,12 +221,17 @@ public class GeminiClient : ILLMClient, IChatClient
         using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
 
-        // SSE (alt=sse): "data: {json}" 行が流れてくる
-        while (!reader.EndOfStream)
+        // SSE (alt=sse): "data: {json}" 行が流れてくる。usageMetadata は各チャンクの累計値なので最後の値を使う
+        bool complete = false;
+        LlmUsage? lastUsage = null;
+        try
+        {
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
             string? line = await reader.ReadLineAsync(ct);
-            if (line is null || !line.StartsWith("data: "))
+            if (line is null) break;
+            if (!line.StartsWith("data: "))
             {
                 continue;
             }
@@ -224,7 +240,13 @@ public class GeminiClient : ILLMClient, IChatClient
             string text;
             using (JsonDocument doc = JsonDocument.Parse(data))
             {
+                if (ParseUsage(doc.RootElement, LlmOperation.Stream, completed: true) is { } chunkUsage)
+                {
+                    lastUsage = chunkUsage;
+                }
                 text = ExtractText(doc.RootElement);
+                if (doc.RootElement.TryGetProperty("candidates", out var candidates) && candidates.GetArrayLength() > 0 &&
+                    candidates[0].TryGetProperty("finishReason", out var finish) && finish.GetString() is "STOP" or "MAX_TOKENS") complete = true;
             }
 
             if (!string.IsNullOrEmpty(text))
@@ -232,6 +254,46 @@ public class GeminiClient : ILLMClient, IChatClient
                 yield return text;
             }
         }
+        if (!complete) throw new LlmProviderException(LlmErrorKind.Network);
+        }
+        finally
+        {
+            if (lastUsage is not null)
+            {
+                LlmUsageNotifier.Raise(UsageReported, lastUsage with { Completed = complete });
+            }
+        }
+    }
+
+    private static long? ReadLong(JsonElement obj, string name)
+        => obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long n)
+            ? n : null;
+
+    /// <summary>usageMetadata を正規化する。無ければ null。</summary>
+    private LlmUsage? ParseUsage(JsonElement root, LlmOperation operation, bool completed)
+    {
+        if (!root.TryGetProperty("usageMetadata", out var usage) || usage.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        long? candidates = ReadLong(usage, "candidatesTokenCount");
+        long? thoughts = ReadLong(usage, "thoughtsTokenCount");
+        return new LlmUsage("gemini", _model, operation,
+            ReadLong(usage, "promptTokenCount"),
+            LlmUsageNotifier.Sum(candidates, thoughts),
+            ReadLong(usage, "cachedContentTokenCount"),
+            thoughts,
+            completed);
+    }
+
+    private void ReportUsage(JsonElement root, LlmOperation operation, bool completed)
+    {
+        if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("error", out _))
+        {
+            return; // エラー応答は使用量の対象外 (失敗として呼び出し側が数える)
+        }
+        LlmUsageNotifier.Raise(UsageReported,
+            ParseUsage(root, operation, completed) ?? new LlmUsage("gemini", _model, operation, null, null, Completed: completed));
     }
 
     /// <summary>Claude 形式の role を Gemini 形式に変換する ("assistant" → "model")</summary>
@@ -261,10 +323,18 @@ public class GeminiClient : ILLMClient, IChatClient
     /// <summary>candidates[0].content.parts[*].text を連結する。テキストが無ければ空文字</summary>
     private static string ExtractText(JsonElement root)
     {
+        if (root.TryGetProperty("error", out var error))
+            throw new LlmProviderException(error.TryGetProperty("code", out var code) && code.TryGetInt32(out int status)
+                ? LlmErrorClassifier.FromStatus(status) : LlmErrorKind.Unknown);
+        if (root.TryGetProperty("promptFeedback", out var feedback) && feedback.TryGetProperty("blockReason", out _))
+            throw new LlmProviderException(LlmErrorKind.InvalidRequest);
         if (!root.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
         {
             return string.Empty;
         }
+        if (candidates[0].TryGetProperty("finishReason", out var finish) &&
+            finish.GetString() is { Length: > 0 } reason && reason is not ("STOP" or "MAX_TOKENS"))
+            throw new LlmProviderException(LlmErrorKind.InvalidRequest);
         if (!candidates[0].TryGetProperty("content", out var content) ||
             !content.TryGetProperty("parts", out var parts))
         {

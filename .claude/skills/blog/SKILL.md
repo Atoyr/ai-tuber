@@ -12,14 +12,15 @@ BlogBot(全自動生成)の Claude Code 版で、同じ契約・同じ原則に�
   docs/blog-architecture.md(BlogBot と共通。破壊的変更禁止)
 - **push は外部公開**。ドラフトはまず全文を見せ、ユーザーが明示的に承認したものだけ
   commit & push する(dry-run 原則)
-- 記事の人格・文体はペルソナの `character.md` + `blog_system.md` に従う。スキル側で口調を作らない
+- 記事の人格・文体はペルソナの `soul.md` + `blog_system.md` に従う。スキル側で口調を作らない
 
 ## 対象の解決
 
 1. **ペルソナ**: 環境変数 `PERSONA_DIR`(PowerShell: `$env:PERSONA_DIR`)。未設定なら `personas/default`。
    本番人格「ぽとふ」は sibling の `../ai-tuber-potofu`。ユーザーが「ぽとふ」と言ったら
    PERSONA_DIR 未設定でもそちらを対象にする(どちらを対象にしたか必ず宣言する)。
-   読むもの: `persona.json`(name / slug / bannedWords)、`character.md`、`blog_system.md`
+   読むもの: `persona.json`(name / slug / bannedWords)、`soul.md`、`blog_system.md`
+   soul.md がなければ schema v1 の互換用 character.md を警告して参照する。両方あれば soul.md のみ。人格ファイルを自動変更しない。
    (blog_system.md が無いペルソナならその旨を伝えて中断)
 2. **ブログリポジトリ**: 環境変数 `BLOG_REPO_PATH`。未設定なら sibling の `../ai-tuber-blogs`。
    `content/posts/` が無ければ場所をユーザーに確認する
@@ -74,5 +75,5 @@ BlogBot(全自動生成)の Claude Code 版で、同じ契約・同じ原則に�
 ## やらないこと
 
 - 承認前の push・ai-tuber-blogs の記事以外(デザイン・設定・過去記事)の変更
-- `character.md` や `blog_system.md` の書き換え(人格を直したくなったら `/persona` へ)
+- `soul.md` や `blog_system.md` の書き換え(人格を直したくなったら `/persona` へ)
 - 過去記事の削除・改稿(頼まれた場合も「公開済み記事の変更」であることを確認してから)
