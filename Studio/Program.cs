@@ -43,6 +43,8 @@ var broker = new EventBroker();
 var guard = new StudioRequestGuard(port);
 // 配信と実況の発話資源を1つの調停役で排他する (別プロセスとも data/locks/speech.lock で排他)
 var coordinator = SessionCoordinator.WithSpeechLock(AppConfig.LoadFromEnvironment().DataDir);
+var audioDependencies = new SessionDependencies(level => broker.PublishTransient(
+    new SseEvent("audio-level", JsonSerializer.Serialize(new { level }))));
 
 // LiveEvent → SSE。SessionStateChanged は state イベントとして別経路で合成して流す
 StudioStateNotifier? notifier = null;
@@ -57,7 +59,7 @@ var liveHost = new LiveSessionHost(settingsStore, liveEvent =>
     {
         notifier?.PublishIfChanged();
     }
-}, coordinator);
+}, coordinator, audioDependencies);
 // ゲーム実況イベント → SSE (発話は commentary、診断は log、状態変化は state)
 var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
 {
@@ -73,7 +75,7 @@ var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
             notifier?.PublishIfChanged();
             break;
     }
-}, coordinator);
+}, coordinator, audioDependencies);
 // 統合セッション (コメント + 画面を単一の発話経路で話す)。字幕は実際の再生開始に合わせた subtitle イベント
 var unifiedHost = new UnifiedSessionHost(settingsStore, unifiedEvent =>
 {
@@ -86,7 +88,7 @@ var unifiedHost = new UnifiedSessionHost(settingsStore, unifiedEvent =>
     {
         notifier?.PublishIfChanged();
     }
-}, coordinator);
+}, coordinator, audioDependencies);
 var launcher = new AppLauncher(new ProcessRunner(), AppConfig.LoadFromEnvironment);
 notifier = new StudioStateNotifier(broker, launcher, liveHost, commentaryHost, unifiedHost);
 
@@ -107,6 +109,80 @@ app.Use((context, next) => guard.InvokeAsync(context, () => next(context)));
 
 app.UseDefaultFiles();  // / → wwwroot/index.html
 app.UseStaticFiles();
+// 選択中のペルソナに同梱された立ち絵のみ。任意のファイル名は配信しない。
+app.MapGet("/potofu/{name}", (string name) =>
+{
+    if (name is not ("base.png" or "eyes-closed-draft.png" or "mouth-open-reference.png"))
+        return Results.NotFound();
+    string path = Path.GetFullPath(Path.Combine(liveHost.EffectiveSettings().PersonaDir, "assets", "avatar", name));
+    return File.Exists(path) ? Results.File(path, "image/png") : Results.NotFound();
+});
+// ポトフ用モデルだけを選択中のペルソナから読む。実行用モデルがなければ未設定。
+string? PotofuLive2DModelPath()
+{
+    string directory = liveHost.EffectiveSettings().PersonaDir;
+    var persona = PersonaPackage.Load(directory);
+    return persona.Manifest.Slug == "potofu"
+        ? Path.Combine(directory, "assets", "live2d", "potofu.model3.json")
+        : null;
+}
+// Expose only files listed in the model manifest.
+app.MapGet("/api/live2d/manifest", () =>
+{
+    try
+    {
+        string? path = PotofuLive2DModelPath();
+        if (path is null || !File.Exists(path)) return Results.NotFound();
+        var assets = Medoz.Studio.Live2D.Live2DAssets.Load(path);
+        return Results.Json(new { model = "/api/live2d/model/" + Uri.EscapeDataString(assets.ManifestName) });
+    }
+    catch (Exception e) when (e is PersonaLoadException or InvalidDataException or IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    {
+        return Results.Problem("Live2D model assets could not be loaded.", statusCode: 503);
+    }
+});
+app.MapGet("/api/live2d/core.js", () =>
+{
+    try
+    {
+        string? sdk = Environment.GetEnvironmentVariable("CUBISM_WEB_SDK_DIR");
+        if (string.IsNullOrWhiteSpace(sdk) && File.Exists("data/live2d.json"))
+        {
+            using var config = JsonDocument.Parse(File.ReadAllText("data/live2d.json"));
+            if (config.RootElement.TryGetProperty("sdkDirectory", out var value) && value.ValueKind == JsonValueKind.String)
+                sdk = value.GetString();
+        }
+        if (string.IsNullOrWhiteSpace(sdk)) return Results.NotFound();
+        string path = Path.GetFullPath(Path.Combine(sdk, "Core", "live2dcubismcore.min.js"));
+        if (!File.Exists(path) || new FileInfo(path).Length > 20 * 1024 * 1024) return Results.NotFound();
+        return Results.File(path, "text/javascript; charset=utf-8");
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    {
+        return Results.NotFound();
+    }
+});
+app.MapGet("/api/live2d/model/{**resource}", (string? resource) =>
+{
+    if (string.IsNullOrEmpty(resource)) return Results.NotFound();
+    try
+    {
+        string? path = PotofuLive2DModelPath();
+        if (path is null || !File.Exists(path)) return Results.NotFound();
+        string? file = Medoz.Studio.Live2D.Live2DAssets.Load(path).Resolve(resource);
+        if (file is null) return Results.NotFound();
+        string type = Path.GetExtension(file).ToLowerInvariant() switch
+        {
+            ".json" => "application/json", ".png" => "image/png", ".wav" => "audio/wav",
+            ".mp3" => "audio/mpeg", ".ogg" => "audio/ogg", _ => "application/octet-stream"
+        };
+        return Results.File(file, type);
+    }
+    catch (Exception e) when (e is PersonaLoadException or InvalidDataException or IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    {
+        return Results.NotFound();
+    }
+});
 app.MapMemoryEndpoints(settingsStore);
 
 var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -555,6 +631,9 @@ app.MapGet("/api/events", async (HttpContext context) =>
 
     try
     {
+        // 通知がまだ無いセッションでも EventSource の onopen が発火するようにする。
+        await context.Response.WriteAsync(": connected\n\n", context.RequestAborted);
+        await context.Response.Body.FlushAsync(context.RequestAborted);
         await foreach (var sseEvent in broker.SubscribeAsync(context.RequestAborted, replay))
         {
             await context.Response.WriteAsync(sseEvent.ToWireFormat(), context.RequestAborted);

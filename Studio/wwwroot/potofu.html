@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ぽとふ まばたき・口パクの試作</title>
+<style>
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #392d29; background: #f6efe8; }
+body { margin: 0; }
+main { max-width: 860px; margin: auto; padding: 1.5rem; }
+h1 { font-size: 1.35rem; }
+p { line-height: 1.6; }
+.controls { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; padding: .75rem 0; }
+button { cursor: pointer; border: 1px solid #ae8172; border-radius: .6rem; padding: .65rem 1rem; color: #4d302a; background: white; font: inherit; }
+button:disabled { opacity: .55; cursor: default; }
+.portrait { position: relative; width: min(100%, 512px); aspect-ratio: 2 / 3; overflow: hidden; background: #fffaf5; }
+.portrait img { position: absolute; inset: 0; width: 100%; height: 100%; }
+#eyes {
+  -webkit-mask-image: radial-gradient(ellipse 5.8% 2.8% at 44.7% 15.2%, #000 44%, transparent 100%), radial-gradient(ellipse 5.8% 2.8% at 54.8% 15.2%, #000 44%, transparent 100%);
+  mask-image: radial-gradient(ellipse 5.8% 2.8% at 44.7% 15.2%, #000 44%, transparent 100%), radial-gradient(ellipse 5.8% 2.8% at 54.8% 15.2%, #000 44%, transparent 100%);
+  opacity: 0;
+}
+#mouth {
+  -webkit-mask-image: radial-gradient(ellipse 5.5% 2.3% at 50% 18.7%, #000 38%, transparent 100%);
+  mask-image: radial-gradient(ellipse 5.5% 2.3% at 50% 18.7%, #000 38%, transparent 100%);
+  opacity: 0;
+}
+.note { color: #6b5148; font-size: .9rem; }
+html.obs, html.obs body { width: 100%; height: 100%; background: transparent; overflow: hidden; }
+html.obs main { width: 100%; height: 100%; max-width: none; padding: 0; display: flex; justify-content: center; align-items: center; }
+html.obs main > :not(.portrait) { display: none; }
+html.obs .portrait { width: min(100vw, 66.666667vh); height: min(100vh, 150vw); background: transparent; }
+</style>
+<script>if (new URLSearchParams(location.search).get('obs') === '1') document.documentElement.classList.add('obs');</script>
+</head>
+<body>
+<main>
+  <h1>ぽとふのまばたき・口パク（試作）</h1>
+  <p>まばたきは自動です。Studioで開くとVOICEVOXの音声に合わせて口が動きます。</p>
+  <div class="controls">
+    <button id="studio" type="button">Studioの音声と連携</button>
+    <button id="demo" type="button">口パクのデモ</button>
+    <button id="mic" type="button">マイクで口パク</button>
+    <button id="stop" type="button" disabled>口パク停止</button>
+  </div>
+  <p id="status" role="status">待機中</p>
+  <p class="note">Studioとの連携は音量のみを受け取り、音声や会話を送信しません。マイクは任意です。ファイルとして開いた場合はStudio連携を使用できません。</p>
+  <div class="portrait" aria-label="ぽとふのアニメーション">
+    <img src="/potofu/base.png" alt="ぽとふの立ち絵">
+    <img id="eyes" src="/potofu/eyes-closed-draft.png" alt="">
+    <img id="mouth" src="/potofu/mouth-open-reference.png" alt="">
+  </div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const eyes = document.getElementById('eyes');
+  const mouth = document.getElementById('mouth');
+  const status = document.getElementById('status');
+  const stopButton = document.getElementById('stop');
+  const micButton = document.getElementById('mic');
+  let mode = 'idle', generation = 0, stream = null, audio = null, raf = 0, demoTimer = 0, blinkTimer = 0, source = null, levelTimer = 0;
+
+  function scheduleBlink() {
+    blinkTimer = setTimeout(() => {
+      eyes.style.opacity = '1';
+      setTimeout(() => { eyes.style.opacity = '0'; scheduleBlink(); }, 135);
+    }, 2500 + Math.random() * 3000);
+  }
+
+  async function stopMouth() {
+    generation++;
+    mode = 'idle';
+    clearTimeout(demoTimer);
+    clearTimeout(levelTimer);
+    if (source) { source.close(); source = null; }
+    cancelAnimationFrame(raf);
+    const oldStream = stream, oldAudio = audio;
+    stream = null; audio = null;
+    if (oldStream) oldStream.getTracks().forEach(track => track.stop());
+    if (oldAudio && oldAudio.state !== 'closed') await oldAudio.close();
+    mouth.style.opacity = '0';
+    stopButton.disabled = true;
+    micButton.disabled = false;
+    status.textContent = '待機中';
+  }
+
+  async function startStudio() {
+    await stopMouth();
+    if (!/^https?:$/.test(location.protocol)) {
+      status.textContent = 'Studioを起動し、http://127.0.0.1:5100/potofu/animation.html を開いてください。';
+      return;
+    }
+    mode = 'studio'; stopButton.disabled = false;
+    status.textContent = 'Studioに接続中…';
+    source = new EventSource('/api/events?replay=0');
+    source.onopen = () => { if (mode === 'studio') status.textContent = 'Studioの音声を待機中'; };
+    source.onerror = () => { mouth.style.opacity = '0'; if (mode === 'studio') status.textContent = 'Studioに再接続中…'; };
+    source.addEventListener('audio-level', event => {
+      try {
+        const level = JSON.parse(event.data).level;
+        if (!Number.isFinite(level)) return;
+        mouth.style.opacity = String(Math.max(0, Math.min(1, (level - 0.012) * 45)));
+        clearTimeout(levelTimer);
+        levelTimer = setTimeout(() => { mouth.style.opacity = '0'; }, 500);
+      } catch { mouth.style.opacity = '0'; }
+    });
+  }
+  document.getElementById('studio').addEventListener('click', startStudio);
+
+  document.getElementById('demo').addEventListener('click', async () => {
+    await stopMouth();
+    mode = 'demo'; stopButton.disabled = false; status.textContent = '口パクのデモ中';
+    let open = false;
+    function tick() {
+      if (mode !== 'demo') return;
+      open = !open; mouth.style.opacity = open ? '1' : '0';
+      demoTimer = setTimeout(tick, open ? 180 : 120);
+    }
+    tick();
+  });
+
+  micButton.addEventListener('click', async () => {
+    await stopMouth();
+    const requestId = ++generation;
+    micButton.disabled = true;
+    status.textContent = 'マイクへのアクセスを確認中…';
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('このブラウザではマイク入力を利用できません。');
+      const acquired = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
+      if (generation !== requestId) { acquired.getTracks().forEach(track => track.stop()); return; }
+      stream = acquired;
+      audio = new AudioContext();
+      await audio.resume();
+      if (generation !== requestId) return;
+      const analyser = audio.createAnalyser(); analyser.fftSize = 1024;
+      audio.createMediaStreamSource(stream).connect(analyser);
+      const data = new Float32Array(analyser.fftSize);
+      mode = 'mic'; stopButton.disabled = false;
+      status.textContent = 'マイク入力中（停止ボタンで終了）';
+      function sample() {
+        if (mode !== 'mic') return;
+        analyser.getFloatTimeDomainData(data);
+        let sum = 0; for (const value of data) sum += value * value;
+        const rms = Math.sqrt(sum / data.length);
+        mouth.style.opacity = String(Math.max(0, Math.min(1, (rms - 0.012) * 45)));
+        raf = requestAnimationFrame(sample);
+      }
+      sample();
+    } catch (error) {
+      await stopMouth();
+      status.textContent = 'マイクを使えません: ' + (error?.message || '不明なエラー');
+    }
+  });
+  stopButton.addEventListener('click', stopMouth);
+  window.addEventListener('pagehide', () => { clearTimeout(blinkTimer); stopMouth(); });
+  scheduleBlink();
+  if (/^https?:$/.test(location.protocol)) startStudio();
+})();
+</script>
+</body>
+</html>

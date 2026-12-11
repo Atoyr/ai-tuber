@@ -444,6 +444,16 @@ purupuruStopBtn.addEventListener("click", async () => {
 
 /* 配信画面 (OBS ブラウザソース用) の URL をクリップボードへ */
 const overlayCopyBtn = qs("overlay-copy-btn");
+const potofuLive2dCopyBtn = qs("potofu-live2d-copy-btn");
+potofuLive2dCopyBtn.addEventListener("click", async () => {
+  const url = new URL("/potofu-live2d.html?obs=1", location.origin).toString();
+  try {
+    await navigator.clipboard.writeText(url);
+    potofuLive2dCopyBtn.textContent = "コピーしました";
+  } catch {
+    potofuLive2dCopyBtn.textContent = url;
+  }
+});
 overlayCopyBtn.addEventListener("click", async () => {
   const url = new URL("/overlay", location.origin).toString();
   try {
