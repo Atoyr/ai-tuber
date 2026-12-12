@@ -82,6 +82,15 @@ public sealed class EventBroker
         }
     }
 
+    /// <summary>短命の音量イベントは履歴に保存せず、現在の購読者だけに送る。</summary>
+    public void PublishTransient(SseEvent sseEvent)
+    {
+        ArgumentNullException.ThrowIfNull(sseEvent);
+        Channel<SseEvent>[] targets;
+        lock (_lock) { targets = _subscribers.ToArray(); }
+        foreach (var channel in targets) channel.Writer.TryWrite(sseEvent);
+    }
+
     /// <summary>
     /// 購読を開始する。まずバッファ内容をリプレイし、その後の新着を ct キャンセルまで流し続ける。
     /// </summary>
