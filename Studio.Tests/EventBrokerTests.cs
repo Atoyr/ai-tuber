@@ -12,6 +12,19 @@ public class EventBrokerTests
     private static SseEvent Ev(int n) => new("log", $"{{\"n\":{n}}}");
 
     [Fact]
+    public async Task TransientEventsReachActiveSubscribersWithoutEnteringReplay()
+    {
+        var broker = new EventBroker();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var subscription = broker.SubscribeAsync(cts.Token, replay: false).GetAsyncEnumerator();
+        var next = subscription.MoveNextAsync().AsTask();
+        broker.PublishTransient(new SseEvent("audio-level", "{\"level\":0.5}"));
+        Assert.True(await next);
+        Assert.Equal("audio-level", subscription.Current.Name);
+        Assert.Empty(broker.Snapshot());
+    }
+
+    [Fact]
     public void 容量を超えたら古いイベントから落ちる()
     {
         var broker = new EventBroker(capacity: 200);

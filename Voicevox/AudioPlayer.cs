@@ -10,11 +10,13 @@ namespace Medoz.Voicevox;
 public class AudioPlayer : IDisposable
 {
     private readonly MMDevice _device;
+    private readonly Action<float>? _onLevel;
 
     public string DeviceName => _device.FriendlyName;
 
-    public AudioPlayer(string deviceNameFragment)
+    public AudioPlayer(string deviceNameFragment, Action<float>? onLevel = null)
     {
+        _onLevel = onLevel;
         if (string.IsNullOrEmpty(deviceNameFragment))
         {
             throw new ArgumentNullException(nameof(deviceNameFragment), "Device name fragment cannot be null or empty");
@@ -93,10 +95,23 @@ public class AudioPlayer : IDisposable
         output.Init(reader);
         output.Play();
         onStarted?.Invoke();
-
-        using (cancellationToken.Register(() => output.Stop()))
+        using var levelCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task? levelTask = _onLevel is null ? null : PlaybackLevel.RunAsync(wavData, _onLevel, levelCts.Token);
+        try
         {
-            await tcs.Task;
+            using (cancellationToken.Register(() => output.Stop()))
+            {
+                await tcs.Task;
+            }
+        }
+        finally
+        {
+            levelCts.Cancel();
+            if (levelTask is not null)
+            {
+                try { await levelTask; } catch { /* 口パクの失敗で音声を止めない */ }
+                try { _onLevel!(0); } catch { }
+            }
         }
         cancellationToken.ThrowIfCancellationRequested();
     }

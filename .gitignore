@@ -485,6 +485,7 @@ $RECYCLE.BIN/
 
 # Studio の UI 設定 (実行時に変化するファイル)
 data/studio.json
+data/live2d.json
 
 # 実行時の状態ファイル (公開ログ・プロセス間ロック・保存時のバックアップ/退避/一時ファイル)
 data/**/publish-log.jsonl
