@@ -152,6 +152,9 @@ POST /api/commentary/start   → body: { window: "<タイトル片>", game?: "<�
                                game はペルソナの knowledge/<名前>.md を実況コンテキストに結合する任意指定)
 POST /api/commentary/stop    → ゲーム実況の停止
 GET  /api/settings           → 現在の実効設定 (シークレットは "set"/"unset" のみ)
+GET  /api/session            → 操作ヘッダー名と起動ごとのトークン。変更要求に X-Studio-Token を付与
+DELETE /api/settings/{name}  → 指定した設定の上書きを解除
+GET  /api/overlay/config     → 選択中の表示先と SDK・モデル・PNG の準備状態
 PUT  /api/settings           → 変更項目のみ受け取り studio.json 更新 + 反映可能なものは即時反映
 GET  /api/devices            → 出力デバイス名の一覧
 GET  /api/events             → SSE。LiveEvent と AppLauncher の状態変化を JSON で流す

@@ -124,19 +124,28 @@ function appendComment(author, text) {
 async function setupAvatar() {
   if (!SHOW_AVATAR) return;
 
-  let url = PARAMS.get("avatarUrl");
-  if (!url) {
-    try {
-      const res = await fetch("/api/overlay/config");
-      const config = await res.json();
-      url = config.avatarUrl;
-    } catch (_) {
-      // Studio に繋がらない場合はアバター無しで字幕だけ動かす (配信を止めない)
-      return;
+  try {
+    const res = await fetch("/api/overlay/config");
+    if (!res.ok) return;
+    const config = await res.json();
+    const raw = PARAMS.get("avatarUrl") || avatarFrame.dataset.defaultSrc ||
+      (Object.hasOwn(config, "selected") ? config.selected : config.avatarUrl);
+    if (!raw) return;
+    const target = new URL(raw, location.href);
+    if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) return;
+    const allowed = new Set([location.origin]);
+    if (config.avatarUrl) {
+      const configured = new URL(config.avatarUrl);
+      if (["127.0.0.1", "localhost", "[::1]"].includes(configured.hostname) &&
+          !configured.username && !configured.password) allowed.add(configured.origin);
     }
+    if (!allowed.has(target.origin)) return;
+    if (target.origin === location.origin &&
+        !["/potofu.html", "/potofu-live2d.html", "/avatar/png", "/avatar/live2d"].includes(target.pathname)) return;
+    avatarFrame.src = target.href;
+  } catch {
+    return; // Keep subtitles and comments running even if avatar setup fails.
   }
-  if (!url) return;
-  avatarFrame.src = url;
   avatarFrame.hidden = false;
 }
 

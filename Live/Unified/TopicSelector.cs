@@ -17,6 +17,9 @@ public enum TopicKind
 
     /// <summary>無言が続いたのでフリートーク。</summary>
     FreeTalk,
+
+    /// <summary>ゲームから直接届いた状態の変化を実況する。</summary>
+    Game,
 }
 
 /// <summary>キャプチャした画面 1 枚。最新の 1 枚だけを保持し、古いものは蓄積しない。</summary>
@@ -226,7 +229,7 @@ public sealed class TopicSelector
 
     /// <summary>次のターンの話題を決める。選んだコメント・画面は消費される。</summary>
     /// <param name="screenUsable">画面実況を候補にしてよいか (画像入力対応・キャプチャ有効・レート制限中でない)。</param>
-    public TopicDecision Decide(DateTimeOffset now, bool paused, bool screenUsable)
+    public TopicDecision Decide(DateTimeOffset now, bool paused, bool screenUsable, bool gameDue = false)
     {
         lock (_lock)
         {
@@ -242,6 +245,12 @@ public sealed class TopicSelector
             bool screenDue = screen is not null && (_lastScreenTurnAt is not DateTimeOffset last ||
                                                     (now - last).TotalSeconds >= o.ScreenMinIntervalSec);
             bool hasComments = _pending.Count > 0;
+            if (gameDue && (!hasComments || _consecutiveCommentTurns >= Math.Max(1, o.ScreenAfterCommentTurns)))
+            {
+                _consecutiveCommentTurns = 0;
+                _lastActivity = now;
+                return new TopicDecision(TopicKind.Game, [], null, "ゲームの進行を実況");
+            }
 
             if (hasComments && screenDue && _consecutiveCommentTurns >= Math.Max(1, o.ScreenAfterCommentTurns))
             {

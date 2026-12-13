@@ -12,6 +12,8 @@ public record OAuth2Token(
     [property: JsonPropertyName("scope"), JsonConverter(typeof(ScopesJsonConverter))] Scopes Scope,
     [property: JsonPropertyName("refresh_token")] string? RefreshToken)
 {
+    public override string ToString() => $"OAuth2Token (Scope={Scope}, ExpiresIn={ExpiresIn})";
+
     public virtual bool Equals(OAuth2Token? other)
     {
         if (other is null)

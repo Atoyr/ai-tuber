@@ -37,7 +37,7 @@ public sealed record CommentaryStatus(string State, string? Window, DateTimeOffs
 /// </summary>
 public sealed class CommentarySessionHost : IAsyncDisposable
 {
-    /// <summary>停止を待つ上限。超えたら資源を強制解放して Faulted にする。</summary>
+    /// <summary>停止を待つ上限。超えたら Stopping を返し、終了後に資源を解放する。</summary>
     public static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(30);
 
     private readonly StudioSettingsStore _settings;
@@ -220,6 +220,7 @@ public sealed class CommentarySessionHost : IAsyncDisposable
                     observer: observer);
 
                 var cts = new CancellationTokenSource();
+                lease.Runtime = runtime;
                 _lease = lease;
                 _cts = cts;
                 _speaker = speaker;
@@ -292,7 +293,7 @@ public sealed class CommentarySessionHost : IAsyncDisposable
 
     /// <summary>
     /// 実況セッションを停止する (ループ完了と後始末まで待つ)。二重 stop は同じ終了処理を待つ。
-    /// 故障 (Faulted) 後も停止でき、停止後は再開始できる。<see cref="StopTimeout"/> を超えたら資源を強制解放する。
+    /// 故障 (Faulted) 後も停止でき、停止後は再開始できる。<see cref="StopTimeout"/> を超えたら Stopping を返し、終了後に資源を解放する。
     /// </summary>
     public Task<CommentaryStatus> StopAsync()
     {
@@ -310,7 +311,13 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             var runTask = _runTask;
             var speaker = _speaker;
             var capture = _capture;
-            _stopTask = Task.Run(() => StopCoreAsync(cts, runTask, speaker, capture));
+            var cleanup = Task.Run(() => StopCoreAsync(cts, runTask, speaker, capture));
+            _stopTask = StopResponse.WaitAsync(cleanup, _dependencies.StopResponseTimeout ?? StopTimeout, () =>
+            {
+                Emit(new CommentaryLogMessage(DateTimeOffset.Now, "error",
+                    "停止処理が続いています。終了まで再開できません。応答が戻らない場合は Studio を再起動してください。"));
+                return Status();
+            });
             return _stopTask;
         }
     }
@@ -318,20 +325,10 @@ public sealed class CommentarySessionHost : IAsyncDisposable
     private async Task<CommentaryStatus> StopCoreAsync(CancellationTokenSource cts, Task runTask,
                                                        ISpeaker? speaker, IWindowCapture? capture)
     {
-        bool timedOut = false;
         try
         {
-            cts.Cancel();
-            try
-            {
-                await runTask.WaitAsync(StopTimeout); // 致命例外は RunLoopAsync 内で握り済み
-            }
-            catch (TimeoutException)
-            {
-                timedOut = true;
-                Emit(new CommentaryLogMessage(DateTimeOffset.Now, "error",
-                    $"[error] 実況の停止が {StopTimeout.TotalSeconds:0} 秒を超えたため、資源を強制的に解放しました"));
-            }
+            try { cts.Cancel(); }
+            finally { if (runTask is not null) await runTask; }
         }
         finally
         {
@@ -344,29 +341,26 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             {
                 Emit(new CommentaryLogMessage(DateTimeOffset.Now, "error", $"[error] 後始末に失敗: {ex.Message}"));
             }
+            var finalState = new CommentaryStateChanged(DateTimeOffset.Now, _faulted ? "Faulted" : "Stopped");
             lock (_lock)
             {
-                _faulted = timedOut || _faulted;
                 _cts = null;
                 _runTask = null;
                 _speaker = null;
                 _capture = null;
                 _window = null;
                 _startedAt = null;
+                // 観測は停止後も直近の値として残し、記録ファイルだけ閉じる
+                var observer = _observer;
+                _observer = null;
+                if (observer is not null && !_faulted) observer.State(SessionState.Stopped);
+                _observation?.Dispose();
+                cts.Dispose();
                 _lease?.Dispose();
                 _lease = null;
                 _stopTask = null;
             }
-            // 観測は停止後も直近の値として残し、記録ファイルだけ閉じる
-            var observer = _observer;
-            _observer = null;
-            if (observer is not null && !_faulted) observer.State(SessionState.Stopped);
-            _observation?.Dispose();
-            if (!timedOut)
-            {
-                cts.Dispose();
-            }
-            Emit(new CommentaryStateChanged(DateTimeOffset.Now, Status().State));
+            Emit(finalState);
         }
         return Status();
     }

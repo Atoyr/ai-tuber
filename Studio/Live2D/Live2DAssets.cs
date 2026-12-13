@@ -76,6 +76,9 @@ public sealed class Live2DAssets
         if (string.IsNullOrWhiteSpace(relative) || relative.Contains('\\') || relative.Contains(':') ||
             relative.StartsWith('/') || relative.Split('/').Any(p => p is "" or "." or ".."))
             throw new InvalidDataException("Invalid model resource path.");
+        for (string? dir = root; dir is not null; dir = Path.GetDirectoryName(dir))
+            if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Model parent directories may not be links.");
         string current = root;
         // Do not follow links, including directory junctions in the relative path.
         foreach (string part in relative.Split('/'))

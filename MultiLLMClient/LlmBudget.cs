@@ -12,7 +12,7 @@ namespace Medoz.MultiLLMClient;
 /// <param name="CachedInputPerMillionTokens">Optional. When unset, cached input is charged at the input rate
 /// (an upper bound for providers that discount cache reads).</param>
 public sealed record LlmPriceRate(string Provider, string Model, decimal InputPerMillionTokens, decimal OutputPerMillionTokens,
-                                  decimal? CachedInputPerMillionTokens = null)
+                                  decimal? CachedInputPerMillionTokens = null, decimal? CacheCreationPerMillionTokens = null)
 {
     public bool Matches(string provider, string model)
     {
@@ -80,7 +80,7 @@ public sealed record LlmBudgetSettings
         foreach (var r in Rates)
         {
             if (string.IsNullOrWhiteSpace(r.Provider) || string.IsNullOrWhiteSpace(r.Model) ||
-                r.InputPerMillionTokens < 0 || r.OutputPerMillionTokens < 0 || r.CachedInputPerMillionTokens < 0)
+                r.InputPerMillionTokens < 0 || r.OutputPerMillionTokens < 0 || r.CachedInputPerMillionTokens < 0 || r.CacheCreationPerMillionTokens < 0)
                 throw new ArgumentException("LLM price rates need a provider, a model and non-negative prices.");
         }
         if (Currency.Length > 8 || Currency.Any(char.IsControl)) throw new ArgumentException("LLM_PRICE_CURRENCY must be a short label (≤ 8 characters).");
@@ -132,7 +132,8 @@ public sealed record LlmBudgetSettings
         [property: JsonPropertyName("model")] string? Model,
         [property: JsonPropertyName("inputPerMTok")] decimal? Input,
         [property: JsonPropertyName("outputPerMTok")] decimal? Output,
-        [property: JsonPropertyName("cachedInputPerMTok")] decimal? CachedInput);
+        [property: JsonPropertyName("cachedInputPerMTok")] decimal? CachedInput,
+        [property: JsonPropertyName("cacheCreationPerMTok")] decimal? CacheCreation);
 
     public static (IReadOnlyList<LlmPriceRate> Rates, string Currency) ReadPricingFile(string path)
     {
@@ -143,7 +144,7 @@ public sealed record LlmBudgetSettings
         catch (JsonException ex) { throw new ArgumentException("LLM_PRICING_FILE is not valid JSON.", ex); }
         if (parsed?.Rates is null) throw new ArgumentException("LLM_PRICING_FILE needs a \"rates\" array.");
         var rates = parsed.Rates.Select(e => e is { Provider: { } p, Model: { } m, Input: { } i, Output: { } o }
-            ? new LlmPriceRate(p, m, i, o, e.CachedInput)
+            ? new LlmPriceRate(p, m, i, o, e.CachedInput, e.CacheCreation)
             : throw new ArgumentException("Each pricing entry needs provider, model, inputPerMTok and outputPerMTok.")).ToList();
         return (rates, parsed.Currency ?? "");
     }
@@ -176,7 +177,10 @@ internal sealed class LlmBudgetTracker
         else
         {
             decimal cachedRate = rate.CachedInputPerMillionTokens ?? rate.InputPerMillionTokens;
-            _cost += ((input - cached) * rate.InputPerMillionTokens + cached * cachedRate + output * rate.OutputPerMillionTokens) / 1_000_000m;
+            long created = Math.Min(input - cached, Math.Max(0, usage.CacheCreationTokens ?? 0));
+            if (created > 0 && rate.CacheCreationPerMillionTokens is null) _lowerBound = true;
+            _cost += ((input - cached - created) * rate.InputPerMillionTokens + cached * cachedRate
+                + created * (rate.CacheCreationPerMillionTokens ?? 0m) + output * rate.OutputPerMillionTokens) / 1_000_000m;
         }
         var alerts = new List<LlmBudgetAlert>();
         if (_settings.CostLimit is decimal costLimit)

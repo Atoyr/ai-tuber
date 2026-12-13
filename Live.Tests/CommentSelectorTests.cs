@@ -68,7 +68,7 @@ public class CommentSelectorTests
         var batch = new List<Comment>
         {
             new("A", "ふつう"),
-            new("B", "元気?"), // 全角
+            new("B", "元気？"), // 全角
         };
 
         var picked = selector.Select(batch, max: 5);

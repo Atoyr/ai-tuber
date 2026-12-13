@@ -107,4 +107,35 @@ public class LiveMessagesTests
         Assert.Contains("topic 11", request);          // 末尾50件の先頭
         Assert.Contains("topic 60", request);
     }
+
+    [Fact]
+    public void FifteenTurnsAndFailedAttemptsPreserveCompletePairs()
+    {
+        var history = new List<ChatMessage>();
+        for (int i = 1; i <= 15; i++)
+        {
+            if (i == 13)
+            {
+                for (int failure = 0; failure < 3; failure++)
+                {
+                    List<ChatMessage> request = [.. history, new("user", "failed")];
+                    Assert.Equal(25, request.Count);
+                    Assert.Equal("u1", request[0].Content);
+                }
+            }
+            LiveMessages.CommitTurn(history, $"u{i}", $"a{i}", 12);
+            Assert.Equal(Math.Min(i, 12) * 2, history.Count);
+            for (int j = 0; j < history.Count; j++)
+                Assert.Equal(j % 2 == 0 ? "user" : "assistant", history[j].Role);
+        }
+        Assert.Equal("u4", history[0].Content);
+    }
+
+    [Fact]
+    public void DisplayFilterRejectsPrivateNamesAndMessages()
+    {
+        var visible = LiveMessages.ForDisplay([new("a@example.com", "hi"), new("viewer", "090-1234-5678"),
+            new("禁", "止"), new("guest", "今日は")], new Medoz.AiTuber.Core.ModerationFilter(["禁止"]));
+        Assert.Equal("guest", Assert.Single(visible).Author);
+    }
 }

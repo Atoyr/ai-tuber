@@ -31,14 +31,14 @@ public static class ReflectionMessages
 
     /// <summary>
     /// 振り返り用コンテキストを組み立てる。
-    /// 現在の soul.md 本文(既出の判定用)+ 記憶(全配信メモ・直近ツイート・直近ブログ)を渡す。
+    /// 編集可能な見出しと記憶(全配信メモ・直近ツイート・直近ブログ)を渡す。
     /// </summary>
-    public static string BuildContext(MemoryData memory, string characterPrompt, DateTime now)
+    public static string BuildContext(MemoryData memory, string characterPrompt, DateTime now, string referencePrompt = "")
     {
         var parts = new List<string>
         {
             $"現在日時: {now.ToString(DateFormat, CultureInfo.InvariantCulture)}",
-            "## 現在の人格設定 (soul.md。ここに既にあることは提案しない)\n" + characterPrompt.Trim(),
+            "## 現在の人格設定 (soul.md はシステム側の原本を参照)\n" + new SoulDocument(characterPrompt).Instructions,
         };
 
         if (memory.StreamNotes.Count > 0 || memory.RecentTweets.Count > 0 || memory.RecentPosts.Count > 0)
@@ -65,7 +65,8 @@ public static class ReflectionMessages
             parts.Add("## 直近ブログ記事(新しい順)\n" + joined);
         }
 
-        if (memory.StreamNotes.Count == 0 && memory.RecentTweets.Count == 0 && memory.RecentPosts.Count == 0)
+        if (referencePrompt.Length > 0) parts.Add(referencePrompt);
+        if (referencePrompt.Length == 0 && memory.StreamNotes.Count == 0 && memory.RecentTweets.Count == 0 && memory.RecentPosts.Count == 0)
         {
             parts.Add("(まだ記憶がありません。根拠が無いので proposals は空配列にしてください)");
         }
@@ -86,7 +87,7 @@ public static class ReflectionMessages
             return null;
         }
 
-        string cleaned = raw.Replace("```json", "").Replace("```", "").Trim();
+        string cleaned = ModelJson.Unwrap(raw);
 
         try
         {
@@ -97,11 +98,12 @@ public static class ReflectionMessages
             {
                 return null;
             }
-            // 各提案が空でないことを確認(section / add が空なら人格に足せない)
-            if (result.Proposals.Any(p => string.IsNullOrWhiteSpace(p.Section) || string.IsNullOrWhiteSpace(p.Add)))
-            {
+            static bool Invalid(string? value) => string.IsNullOrWhiteSpace(value) ||
+                value.Any(c => char.IsControl(c) || c == '\u2028' || c == '\u2029');
+            if (result.Observations.Any(Invalid) ||
+                result.Proposals.Any(p => p is null || Invalid(p.Section) || Invalid(p.Add) ||
+                    Invalid(p.Reason) || (p.Replaces is not null && Invalid(p.Replaces))))
                 return null;
-            }
             return result;
         }
         catch (JsonException)
@@ -122,6 +124,7 @@ public static class ReflectionMessages
             yield return p.Section;
             yield return p.Add;
             yield return p.Reason;
+            if (p.Replaces is not null) yield return p.Replaces;
         }
     }
 

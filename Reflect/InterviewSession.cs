@@ -17,6 +17,7 @@ public class InterviewSession
     private readonly int _replyMaxTokens;
     private readonly int _summaryMaxTokens;
     private readonly int _maxAttempts;
+    private SoulDocument _document = new("");
 
     public InterviewSession(Persona persona, ModerationFilter filter,
                             int replyMaxTokens = 500, int summaryMaxTokens = 1500, int maxAttempts = 3)
@@ -30,8 +31,12 @@ public class InterviewSession
 
     /// <summary>壁打ちを開始し、インタビュアーの最初の質問を返す</summary>
     public Task<string> StartAsync(string characterPrompt, MemoryData memory, DateTime now,
-                                   CancellationToken ct = default)
-        => ExchangeAsync(InterviewMessages.BuildOpening(characterPrompt, memory, now), ct);
+                                   CancellationToken ct = default, string referencePrompt = "")
+    {
+        _document = new SoulDocument(characterPrompt);
+        _history.Clear();
+        return ExchangeAsync(InterviewMessages.BuildOpening(characterPrompt, memory, now, referencePrompt), ct);
+    }
 
     /// <summary>開発者の発言を送り、インタビュアーの応答を返す</summary>
     public Task<string> AskAsync(string userText, CancellationToken ct = default)
@@ -39,8 +44,16 @@ public class InterviewSession
 
     private async Task<string> ExchangeAsync(string userText, CancellationToken ct)
     {
-        _history.Add(new ChatMessage("user", userText));
-        string reply = await _persona.GenerateAsync(_history, _replyMaxTokens, ct);
+        // Keep the source and all accepted replies. End the interview instead of silently dropping evidence.
+        if (_history.Count >= 42 || (_history.Count > 0 && userText.Length > 4000))
+            return "対話の上限です。/done でここまでの内容をまとめてください。";
+        var input = new ChatMessage("user", userText);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(90));
+        string reply = await _persona.GenerateAsync([.. _history, input], _replyMaxTokens, deadline.Token);
+        if (!_filter.Check(reply, ModerationPurpose.Reflect).Allowed)
+            return "質問を表示できません。別の話題を入力してください。";
+        _history.Add(input);
         _history.Add(new ChatMessage("assistant", reply));
         return reply;
     }
@@ -57,13 +70,14 @@ public class InterviewSession
                 new("user", InterviewMessages.SummarizeRequest),
             };
 
-            string raw = await _persona.GenerateAsync(messages, _summaryMaxTokens, ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(90));
+            string raw = await _persona.GenerateAsync(messages, _summaryMaxTokens, deadline.Token);
 
             ReflectionResult? result = ReflectionMessages.Parse(raw);
             if (result is null)
             {
-                string preview = raw.Length > 80 ? raw[..80] : raw;
-                Console.WriteLine($"[retry] JSONパース失敗: {preview}");
+                Console.WriteLine("[retry] JSONパース失敗");
                 continue;
             }
 
@@ -74,11 +88,11 @@ public class InterviewSession
                 .FirstOrDefault(r => !r.Allowed)?.Reason;
             if (rejected is not null)
             {
-                Console.WriteLine($"[retry] 審査に通らない提案 ({rejected})");
+                Console.WriteLine("[retry] 出力審査で拒否");
                 continue;
             }
 
-            return result;
+            return _document.Validate(result);
         }
         return null;
     }

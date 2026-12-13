@@ -84,6 +84,8 @@
                         <PasswordBox x:Name="OpenAIKeyBox"/>
                         <TextBlock Text="OpenAI モデル (OPENAI_MODEL)" Style="{StaticResource LabelStyle}"/>
                         <TextBox x:Name="OpenAIModelBox"/>
+                        <TextBlock Text="YouTube Live - YOUTUBE_API_KEY" Style="{StaticResource LabelStyle}"/>
+                        <PasswordBox x:Name="YouTubeKeyBox"/>
 
                         <TextBlock Style="{StaticResource HintStyle}" Margin="0,8,0,0"
                                    Text="※ 使わないプロバイダのキーは空のままで構いません。空欄のキーは保存時にスキップされ、既存の環境変数を上書きしません。"/>
@@ -135,7 +137,7 @@
                         <TextBlock Text="話者 ID (VOICEVOX_SPEAKER_ID)" Style="{StaticResource LabelStyle}"/>
                         <TextBox x:Name="SpeakerIdBox" Width="120" HorizontalAlignment="Left"/>
                         <TextBlock Style="{StaticResource HintStyle}"
-                                   Text="話者一覧は VOICEVOX 起動中に http://127.0.0.1:50021/speakers で確認できます。既定は 3 (ずんだもんノーマル)。"/>
+                                   Text="話者一覧は VOICEVOX 起動中に http://127.0.0.1:50021/speakers で確認できます。空欄で話者指定を解除し、ペルソナの既定値を使用します。"/>
 
                         <TextBlock Text="音声出力デバイス (VOICEVOX_OUTPUT_DEVICE)" Style="{StaticResource LabelStyle}"/>
                         <StackPanel Orientation="Horizontal">
@@ -152,6 +154,8 @@
             <TabItem Header="外部アプリ (Studio)">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="12">
+                        <TextBlock Text="Live2D SDK フォルダー (CUBISM_WEB_SDK_DIR)" Style="{StaticResource LabelStyle}"/>
+                        <TextBox x:Name="CubismSdkBox"/>
                         <CheckBox x:Name="SkipApps" Content="この項目を保存しない (スキップ)"
                                   Margin="0,0,0,8"/>
 
@@ -188,18 +192,18 @@
                                   Margin="0,0,0,8"/>
 
                         <TextBlock Style="{StaticResource HintStyle}"
-                                   Text="X Developer Portal (https://developer.twitter.com/en/portal/dashboard) から OAuth 1.0a のキーを取得して入力します。保存すると環境変数に加えて PostX/.env にも書き出されます。"/>
+                                   Text="TwitterBot は投稿権限を持つ OAuth 2.0 のユーザーアクセストークンを使用します。期限切れ時は再設定してください。入力済みの値を消して保存するとユーザー設定を解除します。PostX/.env は変更しません。"/>
 
-                        <TextBlock Text="X_CONSUMER_KEY" Style="{StaticResource LabelStyle}"/>
+                        <TextBlock Text="X_API_KEY（旧設定）" Style="{StaticResource LabelStyle}"/>
                         <PasswordBox x:Name="XConsumerKeyBox"/>
 
-                        <TextBlock Text="X_CONSUMER_SECRET" Style="{StaticResource LabelStyle}"/>
+                        <TextBlock Text="X_API_SECRET（旧設定）" Style="{StaticResource LabelStyle}"/>
                         <PasswordBox x:Name="XConsumerSecretBox"/>
 
                         <TextBlock Text="X_ACCESS_TOKEN" Style="{StaticResource LabelStyle}"/>
                         <PasswordBox x:Name="XAccessTokenBox"/>
 
-                        <TextBlock Text="X_ACCESS_TOKEN_SECRET" Style="{StaticResource LabelStyle}"/>
+                        <TextBlock Text="X_ACCESS_SECRET（旧設定）" Style="{StaticResource LabelStyle}"/>
                         <PasswordBox x:Name="XAccessTokenSecretBox"/>
                     </StackPanel>
                 </ScrollViewer>

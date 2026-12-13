@@ -24,10 +24,31 @@ public sealed class EventBroker
     public const int MaxSubscribers = 16;
 
     private long _dropped;
+    private long _levelSequence;
+    private (string Id, int Segment)? _speech;
+
+    public void PublishLevel(float level)
+    {
+        lock (_lock)
+        {
+            PublishTransient(new SseEvent("audio-level", System.Text.Json.JsonSerializer.Serialize(new
+            {
+                level, sequence = ++_levelSequence, at = DateTimeOffset.UtcNow,
+                utteranceId = _speech?.Id, segment = _speech?.Segment
+            })));
+        }
+    }
 
     private readonly object _lock = new();
     private readonly Queue<SseEvent> _buffer = new();
-    private readonly List<Channel<SseEvent>> _subscribers = new();
+    private readonly List<Subscriber> _subscribers = new();
+
+    private sealed class Subscriber(Channel<SseEvent> control)
+    {
+        public Channel<SseEvent> Control { get; } = control;
+        public Channel<bool> Ready { get; } = Channel.CreateBounded<bool>(1);
+        public SseEvent? Level;
+    }
 
     public int Capacity { get; }
 
@@ -65,9 +86,11 @@ public sealed class EventBroker
     public void Publish(SseEvent sseEvent)
     {
         ArgumentNullException.ThrowIfNull(sseEvent);
-        Channel<SseEvent>[] targets;
+        Subscriber[] targets;
         lock (_lock)
         {
+            if (sseEvent.Name == "subtitle") _speech = sseEvent.Speech;
+            if (sseEvent.Name == "subtitle-end" && sseEvent.Speech == _speech) _speech = null;
             _buffer.Enqueue(sseEvent);
             while (_buffer.Count > Capacity)
             {
@@ -78,7 +101,8 @@ public sealed class EventBroker
         foreach (var channel in targets)
         {
             // 上限付き (DropOldest) なので TryWrite はブロックしない。溢れた分は itemDropped で数える
-            channel.Writer.TryWrite(sseEvent);
+            channel.Control.Writer.TryWrite(sseEvent);
+            channel.Ready.Writer.TryWrite(true);
         }
     }
 
@@ -86,9 +110,13 @@ public sealed class EventBroker
     public void PublishTransient(SseEvent sseEvent)
     {
         ArgumentNullException.ThrowIfNull(sseEvent);
-        Channel<SseEvent>[] targets;
+        Subscriber[] targets;
         lock (_lock) { targets = _subscribers.ToArray(); }
-        foreach (var channel in targets) channel.Writer.TryWrite(sseEvent);
+        foreach (var channel in targets)
+        {
+            Interlocked.Exchange(ref channel.Level, sseEvent);
+            channel.Ready.Writer.TryWrite(true);
+        }
     }
 
     /// <summary>
@@ -100,7 +128,7 @@ public sealed class EventBroker
     /// </param>
     public async IAsyncEnumerable<SseEvent> SubscribeAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct,
-        bool replay = true)
+        bool replay = true, Func<Task>? onSubscribed = null)
     {
         var channel = Channel.CreateBounded<SseEvent>(
             new BoundedChannelOptions(SubscriberQueueCapacity)
@@ -109,6 +137,7 @@ public sealed class EventBroker
                 SingleReader = true,
             },
             _ => Interlocked.Increment(ref _dropped));
+        var subscriber = new Subscriber(channel);
         SseEvent[] replayed;
         lock (_lock)
         {
@@ -117,11 +146,12 @@ public sealed class EventBroker
                 throw new InvalidOperationException($"SSE の同時接続数が上限 ({MaxSubscribers}) に達しています。");
             }
             replayed = replay ? _buffer.ToArray() : [];
-            _subscribers.Add(channel);
+            _subscribers.Add(subscriber);
         }
 
         try
         {
+            if (onSubscribed is not null) await onSubscribed();
             foreach (var buffered in replayed)
             {
                 yield return buffered;
@@ -131,7 +161,7 @@ public sealed class EventBroker
                 bool hasMore;
                 try
                 {
-                    hasMore = await channel.Reader.WaitToReadAsync(ct);
+                    hasMore = await subscriber.Ready.Reader.ReadAsync(ct);
                 }
                 catch (OperationCanceledException)
                 {
@@ -146,13 +176,14 @@ public sealed class EventBroker
                 {
                     yield return sseEvent;
                 }
+                if (Interlocked.Exchange(ref subscriber.Level, null) is { } latest) yield return latest;
             }
         }
         finally
         {
             lock (_lock)
             {
-                _subscribers.Remove(channel);
+                _subscribers.Remove(subscriber);
             }
             channel.Writer.TryComplete();
         }

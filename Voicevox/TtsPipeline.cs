@@ -133,9 +133,10 @@ public sealed class TtsPipeline
             {
                 await playTask;
             }
-            catch
+            catch (Exception playback) when (ex is not OperationCanceledException ||
+                playback is OperationCanceledException || ct.IsCancellationRequested)
             {
-                // 再生側の例外は本来の例外を優先するため握りつぶす
+                // 供給失敗と利用者停止はそのまま返す。再生障害で供給が中止された場合は再生側を伝播する。
             }
             throw;
         }

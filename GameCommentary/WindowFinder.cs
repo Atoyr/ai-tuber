@@ -19,12 +19,12 @@ public static class WindowFinder
         => EnumerateVisibleWindows().Select(w => w.Title).ToList();
 
     /// <summary>
-    /// タイトルに <paramref name="titleFragment"/> を含む最初の可視ウィンドウを返す。
+    /// タイトルに <paramref name="titleFragment"/> を含む一意な可視ウィンドウを返す。
     /// 見つからなければ候補一覧付きの <see cref="InvalidOperationException"/>。
     /// </summary>
     public static (IntPtr Handle, string Title) Find(string titleFragment)
     {
-        if (string.IsNullOrEmpty(titleFragment))
+        if (string.IsNullOrWhiteSpace(titleFragment))
         {
             throw new ArgumentNullException(nameof(titleFragment), "ウィンドウタイトルの一部を指定してください。");
         }
@@ -39,21 +39,41 @@ public static class WindowFinder
         return windows[index];
     }
 
-    /// <summary>
-    /// <paramref name="titles"/> のうち <paramref name="fragment"/> を含む最初の要素の位置。
-    /// 無ければ -1。
-    /// </summary>
+    /// <summary>完全一致を優先し、一意な部分一致も許す。曖昧な場合は選択しない。</summary>
     internal static int IndexOfMatch(IReadOnlyList<string> titles, string fragment)
     {
-        for (int i = 0; i < titles.Count; i++)
-        {
-            if (titles[i].Contains(fragment, StringComparison.Ordinal))
-            {
-                return i;
-            }
-        }
-        return -1;
+        var matches = Enumerable.Range(0, titles.Count)
+            .Where(i => titles[i].Contains(fragment, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var exact = matches.Where(i => titles[i].Equals(fragment, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (exact.Length == 1) return exact[0];
+        if (matches.Length > 1)
+            throw new InvalidOperationException("対象が複数あります。ウィンドウタイトルを詳しく指定してください。");
+        return matches.Length == 1 ? matches[0] : -1;
     }
+
+    // Keep the originally selected handle. Never switch to a different window on failure.
+    internal sealed class Target(IntPtr handle, string fragment)
+    {
+        private readonly uint _process = ProcessOf(handle);
+
+        private static uint ProcessOf(IntPtr window)
+            => GetWindowThreadProcessId(window, out uint process) == 0 ? 0 : process;
+
+        internal void Validate()
+        {
+            var title = new StringBuilder(GetWindowTextLength(handle) + 1);
+            if (_process == 0 || ProcessOf(handle) != _process || !IsWindowVisible(handle) ||
+                IsIconic(handle) || GetWindowText(handle, title, title.Capacity) == 0 ||
+                !title.ToString().Contains(fragment, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("対象が変化または最小化されました。復元するか再選択してください。");
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
     /// <summary>対象ウィンドウが見つからなかったときのメッセージ (候補一覧を含める)。</summary>
     internal static string BuildNotFoundMessage(string fragment, IReadOnlyList<string> titles)

@@ -21,18 +21,20 @@ namespace Medoz.GameCommentary;
 public sealed class WindowCapture : IWindowCapture
 {
     private readonly IntPtr _hWnd;
+    private readonly WindowFinder.Target _target;
     private readonly int _maxWidth;
 
     public string TargetTitle { get; }
 
     /// <summary>
-    /// タイトルに <paramref name="titleFragment"/> を含む最初の可視ウィンドウを対象にする。
+    /// タイトルに <paramref name="titleFragment"/> を含む一意な可視ウィンドウを対象にする。
     /// 見つからなければ <see cref="InvalidOperationException"/>。
     /// </summary>
     public WindowCapture(string titleFragment, int maxWidth = 800)
     {
         _maxWidth = maxWidth;
         (_hWnd, TargetTitle) = WindowFinder.Find(titleFragment);
+        _target = new(_hWnd, titleFragment);
     }
 
     /// <summary>可視で空でないタイトルを持つウィンドウの一覧を返す。</summary>
@@ -42,6 +44,7 @@ public sealed class WindowCapture : IWindowCapture
     /// <inheritdoc />
     public byte[] CaptureJpeg()
     {
+        _target.Validate();
         if (!GetWindowRect(_hWnd, out RECT rect))
         {
             throw new InvalidOperationException("対象ウィンドウの矩形取得に失敗しました。");
@@ -72,6 +75,7 @@ public sealed class WindowCapture : IWindowCapture
             }
         }
 
+        _target.Validate();
         (int targetWidth, int targetHeight) = ImageScaling.FitWidth(width, height, _maxWidth);
         if (targetWidth == width && targetHeight == height)
         {

@@ -54,10 +54,16 @@ public sealed class MemoryMaintenance : IAsyncDisposable
         });
     }
 
-    public async ValueTask DisposeAsync()
+    private readonly object _gate = new();
+    private Task? _disposeTask;
+    public ValueTask DisposeAsync()
     {
-        await _stop.CancelAsync();
-        await _loop;
-        // Keep cancellation source alive so repeated disposal is harmless.
+        lock (_gate) return new(_disposeTask ??= StopAsync());
+    }
+
+    private async Task StopAsync()
+    {
+        try { await _stop.CancelAsync(); await _loop; }
+        finally { _stop.Dispose(); }
     }
 }

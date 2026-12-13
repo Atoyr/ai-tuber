@@ -221,4 +221,36 @@ public class TtsPipelineTests
 
         Assert.Equal(new[] { "a", "b" }, played);
     }
+    [Fact]
+    public async Task PlaybackFaultSurvivesCancellationOfPendingSynthesis()
+    {
+        var pending = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var synth = new DelegateSynth(s =>
+        {
+            if (s.Text == "first") return Task.FromResult(Wav(s.Text));
+            started.SetResult();
+            return pending.Task;
+        });
+        var sink = new DelegateSink(async (_, _) => { await started.Task; throw new IOException("device"); });
+        var pipeline = new TtsPipeline(synth, sink);
+        await Assert.ThrowsAsync<IOException>(() => pipeline.RunAsync(Segments("first", "second")).WaitAsync(TimeSpan.FromSeconds(3)));
+        pending.SetCanceled();
+    }
+
+    [Fact]
+    public async Task PlaybackFaultSurvivesFullQueueCancellation()
+    {
+        var third = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var synth = new DelegateSynth(s =>
+        {
+            if (s.Text == "third") third.TrySetResult();
+            return Task.FromResult(Wav(s.Text));
+        });
+        var sink = new DelegateSink(async (_, _) => { await third.Task; throw new IOException("device"); });
+        var pipeline = new TtsPipeline(synth, sink, capacity: 1);
+        var failure = await Assert.ThrowsAsync<IOException>(() =>
+            pipeline.RunAsync(Segments("first", "second", "third")).WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal("device", failure.Message);
+    }
 }

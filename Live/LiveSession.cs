@@ -122,7 +122,12 @@ public sealed class LiveSession : IAsyncDisposable
         SetState(SessionState.Starting);
         try
         {
-            _source.Start(ct);
+            await _source.StartAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            SetState(SessionState.Stopped);
+            return;
         }
         catch
         {
@@ -135,7 +140,7 @@ public sealed class LiveSession : IAsyncDisposable
         if (_lowLatencySpeech)
         {
             Raise(new SessionNotice(DateTimeOffset.Now, "warn",
-                "低遅延発話モードです: 文ごとに審査して即発話するため、既に流れた音声は撤回できず、文をまたぐ違反は検出できません。"));
+                "低遅延発話モードです: 文ごとに審査して即発話するため、既に流れた音声は撤回できず、後続の文で違反が判明すると残りを中止します。"));
         }
 
         var history = new List<ChatMessage>();   // Claude に渡す会話履歴
@@ -166,7 +171,8 @@ public sealed class LiveSession : IAsyncDisposable
                 string userMessage;
                 if (comments.Count > 0)
                 {
-                    Raise(new CommentsPicked(DateTimeOffset.Now, comments));
+                    var visible = LiveMessages.ForDisplay(comments, _filter);
+                    if (visible.Count > 0) Raise(new CommentsPicked(DateTimeOffset.Now, visible));
                     userMessage = LiveMessages.BuildUserMessage(comments);
                     lastActivity = DateTime.UtcNow;
                 }
@@ -182,21 +188,16 @@ public sealed class LiveSession : IAsyncDisposable
                     continue;
                 }
 
-                history.Add(new ChatMessage("user", userMessage));
-                LiveMessages.TrimHistory(history, _historyTurns);
-
-                var request = MemoryContext.ForTurn(_memory, history, comments);
-                bool usesRecalledMemory = request[^1].Content != history[^1].Content;
+                var request = MemoryContext.ForTurn(_memory, [.. history, new ChatMessage("user", userMessage)], comments,
+                    message => Raise(new SessionNotice(DateTimeOffset.Now, "warn", message)));
+                bool usesRecalledMemory = request[^1].Content != userMessage;
                 string? reply = await RunTurnAsync(request, snap, ct);
                 if (reply is null)
                 {
-                    // 破棄・失敗 (理由は ReplySkipped で通知済み): そのターンの user メッセージも破棄して次へ
-                    history.RemoveAt(history.Count - 1);
                     continue;
                 }
 
-                if (usesRecalledMemory) history.RemoveAt(history.Count - 1);
-                else history.Add(new ChatMessage("assistant", reply));
+                if (!usesRecalledMemory) LiveMessages.CommitTurn(history, userMessage, reply, _historyTurns);
                 if (!_memory.Store.Policy.ViewerMemoryEnabled && !usesRecalledMemory) topicsLog.Add(reply);
                 Raise(new ReplySpoken(DateTimeOffset.Now, reply));
             }
@@ -254,20 +255,30 @@ public sealed class LiveSession : IAsyncDisposable
                 return null;
             }
 
-            if (!_useStreaming)
+            var segments = UtteranceSpeaker.BuildSegments(full, GetStyleMap(snap), snap.AllowedEmotions ?? snap.EmotionStyleIds.Keys.ToArray());
+            if (segments.Count == 0) return null;
+            string finalText = string.Concat(segments.Select(s => s.Segment.Text));
+            if (!_filter.Check(finalText, ModerationPurpose.LiveSpeech).Allowed ||
+                segments.Any(s => !_filter.Check(s.Segment.Text, ModerationPurpose.LiveSpeech).Allowed))
+                throw new FilterViolationException("");
+            var started = new StringBuilder();
+            async IAsyncEnumerable<SpeechSegment> Approved()
             {
-                // 旧経路: 一括で1セグメント (感情タグ解析なし)
-                byte[] wav = await _synthesizer.SynthesizeAsync(new SpeechSegment(full, snap.SpeakerId), turnCts.Token).WaitAsync(turnCts.Token);
-                turnCts.Token.ThrowIfCancellationRequested();
-                await _sink.PlayAsync(wav, turnCts.Token);
-                return full;
+                await Task.CompletedTask;
+                foreach (var part in segments) yield return part.Segment;
             }
-
-            // 審査済みの全文を文単位・感情タグ付きで合成/再生する (合成と再生は並行)
-            var spoken = new StringBuilder();
-            var segments = LiveSpeech.ToSegmentsAsync(SingleAsync(full), _filter, GetStyleMap(snap), spoken, turnCts.Token);
-            await _ttsPipeline.RunAsync(segments, turnCts.Token);
-            return spoken.Length == 0 ? null : spoken.ToString();
+            try
+            {
+                await _ttsPipeline.RunAsync(Approved(), p =>
+                {
+                    if (p.Phase == PlaybackPhase.Started) started.Append(p.Segment.Text);
+                }, turnCts.Token);
+            }
+            catch (Exception) when (started.Length > 0 && !ct.IsCancellationRequested)
+            {
+                Raise(new SessionNotice(DateTimeOffset.Now, "warn", "途中で再生が中断されました。開始済みの部分だけを履歴に残します。"));
+            }
+            return started.Length == 0 ? null : started.ToString();
         }
         catch (FilterViolationException ex)
         {
@@ -303,7 +314,7 @@ public sealed class LiveSession : IAsyncDisposable
         {
             // 途中失敗: 一部は既に流れている可能性がある (撤回不可) ことを明示する
             Raise(new SessionNotice(DateTimeOffset.Now, "warn",
-                $"応答の途中で中止しました。中止前に流れた音声は撤回できません: {spoken}"));
+                "応答の途中で中止しました。中止前に流れた音声は撤回できません。"));
             throw;
         }
         return spoken.Length == 0 ? null : spoken.ToString();
@@ -373,7 +384,7 @@ public sealed class LiveSession : IAsyncDisposable
         using var summaryCts = new CancellationTokenSource(_limits.SummaryTimeout);
         try
         {
-            string summary = await _persona.GenerateAsync(summaryRequest, maxTokens: 150, summaryCts.Token).WaitAsync(summaryCts.Token);
+            string summary = await _persona.SummarizeAsync(summaryRequest, maxTokens: 150, summaryCts.Token).WaitAsync(summaryCts.Token);
             ModerationResult verdict = _filter.Check(summary, ModerationPurpose.Summary);
             if (!verdict.Allowed)
             {
@@ -452,7 +463,7 @@ public sealed class LiveSession : IAsyncDisposable
         if (_styleMap is null || _styleMapSpeakerId != snap.SpeakerId ||
             !ReferenceEquals(_styleMapStyles, snap.EmotionStyleIds))
         {
-            _styleMap = new EmotionStyleMap(snap.SpeakerId, snap.EmotionStyleIds);
+            _styleMap = new EmotionStyleMap(snap.SpeakerId, snap.StyleSpeakerId is int owner && owner != snap.SpeakerId ? null : snap.EmotionStyleIds);
             _styleMapSpeakerId = snap.SpeakerId;
             _styleMapStyles = snap.EmotionStyleIds;
         }
@@ -488,8 +499,7 @@ public sealed class LiveSession : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         // コメントソースは RunAsync 内で Start する = このセッションが所有するので破棄する
-        _source.Dispose();
-        return ValueTask.CompletedTask;
+        return _source.StopAsync();
     }
 }
 

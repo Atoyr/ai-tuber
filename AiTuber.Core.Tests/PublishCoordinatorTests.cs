@@ -133,4 +133,89 @@ public class PublishCoordinatorTests : IDisposable
         Assert.Equal(0, calls);
         Assert.Empty(_log.ReadAll());
     }
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("1", true)]
+    [InlineData("0", false)]
+    [InlineData("true", null)]
+    [InlineData(" 0", null)]
+    [InlineData("typo", null)]
+    public void OnlyExplicitZeroEnablesPublishing(string? raw, bool? expected)
+    {
+        foreach (string name in new[] { "BLOG_DRY_RUN", "TWEET_DRY_RUN" })
+        {
+            if (expected is null) Assert.Throws<ArgumentException>(() => AppConfig.ParseDryRun(name, raw));
+            else Assert.Equal(expected, AppConfig.ParseDryRun(name, raw));
+        }
+    }
+
+    [Theory]
+    [InlineData("tweet")]
+    [InlineData("blog")]
+    public async Task PreviewNeverInvokesSenderOrWritesLog(string kind)
+    {
+        int calls = 0;
+        var result = await new PublishCoordinator(_log, kind).PublishAsync("preview", true,
+            _ => { calls++; return Task.CompletedTask; });
+        Assert.Equal(0, calls);
+        Assert.Equal(PublishStatus.DryRun, result.Status);
+        Assert.False(File.Exists(_log.FilePath));
+    }
+
+    [Fact]
+    public async Task OnlyOneResolutionAfterSendAndNoReplayAfterDeletion()
+    {
+        var memory = new SharedMemory(Path.Combine(_tempDir, "memory.json"));
+        bool refused = false;
+        var outcome = await new PublishCoordinator(_log, "blog").PublishAsync("markdown", false, _ =>
+        {
+            var pending = Assert.Single(_log.Unresolved("blog"));
+            refused = Record.Exception(() => _log.Resolve(pending.OperationId, PublishStatus.Failed)) is ArgumentException;
+            throw new TimeoutException();
+        }, memory: memory, historyText: "Title");
+        Assert.True(refused);
+        Assert.Throws<ArgumentException>(() => _log.Resolve(outcome.OperationId!, PublishStatus.Failed, expectedKind: "tweet"));
+        var entry = _log.Resolve(outcome.OperationId!, PublishStatus.Succeeded);
+        Assert.Throws<ArgumentException>(() => _log.Resolve(entry.OperationId, PublishStatus.Failed));
+        Assert.True(entry.NeedsHistory);
+        int sends = 0;
+        var coordinator = new PublishCoordinator(_log, "blog");
+        var blocked = await coordinator.PublishAsync("next", false, _ => { sends++; return Task.CompletedTask; });
+        Assert.True(blocked.BlockedByUnresolved);
+        _log.ApplyHistory("blog", memory);
+        Assert.Equal("Title", Assert.Single(memory.Load().RecentPosts).Title);
+        memory.Update(d => d.RecentPosts.Clear());
+        _log.Append(entry); // simulate interruption after SQLite commit and before JSONL acknowledgement
+        _log.ApplyHistory("blog", memory);
+        Assert.Empty(memory.Load().RecentPosts);
+        Assert.Empty(_log.Unresolved("blog"));
+        var duplicate = await coordinator.PublishAsync("markdown", false, _ => { sends++; return Task.CompletedTask; });
+        Assert.Equal(PublishStatus.Failed, duplicate.Status);
+        Assert.Equal(0, sends);
+    }
+
+    [Fact]
+    public async Task HistoryFailureBlocksNewPostsAndCanBeRepairedWithoutResending()
+    {
+        var path = Path.Combine(_tempDir, "memory.json");
+        var rejected = new SharedMemory(path, filter: new ModerationFilter(["blockedword"]));
+        var coordinator = new PublishCoordinator(_log, "tweet");
+        int sends = 0;
+        Task Send(CancellationToken _) { sends++; return Task.CompletedTask; }
+
+        var outcome = await coordinator.PublishWithIdAsync("blockedword", false,
+            async ct => { await Send(ct); return "123"; }, memory: rejected, historyText: "blockedword");
+        Assert.Equal("123", Assert.Single(_log.Unresolved("tweet")).PublicationId);
+        Assert.Equal(PublishStatus.Succeeded, outcome.Status);
+        Assert.Equal(3, outcome.ExitCode);
+        Assert.True(Assert.Single(_log.Unresolved("tweet")).NeedsHistory);
+        Assert.Equal(3, (await coordinator.PublishAsync("next", false, Send)).ExitCode);
+        Assert.Equal(3, PublishCli.Handle(["--sync-publish"], _log, "tweet", TextWriter.Null, rejected));
+        var restored = new SharedMemory(path);
+        Assert.Equal(0, PublishCli.Handle(["--sync-publish"], _log, "tweet", TextWriter.Null, restored));
+        Assert.Equal("blockedword", Assert.Single(restored.Load().RecentTweets));
+        Assert.Empty(_log.Unresolved("tweet"));
+        Assert.Equal(1, sends);
+    }
 }

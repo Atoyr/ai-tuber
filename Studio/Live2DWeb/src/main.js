@@ -468,7 +468,7 @@ function startLoop() {
 async function start() {
   try {
     const response = await fetch('/api/live2d/manifest', { cache: 'no-store' });
-    if (response.status === 404) throw new Error('ポトフのLive2Dモデルが見つかりません。');
+    if (response.status === 404) throw new Error('選択中のLive2Dモデルが見つかりません。');
     if (!response.ok) throw new Error('モデルファイルを読み込めません。');
     const config = await response.json();
 
@@ -501,9 +501,13 @@ async function start() {
 
     const mouth = availableParams.has('ParamMouthOpenY');
     const eyes = availableParams.has('ParamEyeLOpen') && availableParams.has('ParamEyeROpen');
-    if (mouth) {
-      disconnect = connectPotofuMouth(value => { state.sseMouth = value; });
-    }
+    disconnect = connectPotofuMouth(value => { if (mouth) state.sseMouth = value; }, {
+      expression(tag) {
+        const mapped = config.expressionMap?.[tag] ?? tag;
+        const fallback = tag === 'joy' || tag === 'fun' ? 'happy' : 'neutral';
+        applyExpression(expressions.some(e => e.name === mapped) ? mapped : fallback);
+      },
+    });
 
     startLoop();
     window.__potofuControl = {

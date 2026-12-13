@@ -1,0 +1,458 @@
+* {
+  box-sizing: border-box;
+}
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: #593c36;
+  font-family: "Noto Sans JP", "Meiryo", sans-serif;
+  font-weight: 800;
+}
+[hidden] {
+  display: none !important;
+}
+#stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  transform: translate(-50%, -50%) scale(var(--scale, 1));
+  --red: #e46342;
+  --cream: #fffbef;
+}
+/* OBS のゲームソースを通す矩形。左上 (32,96)、右下 (1488,915) */
+.paper {
+  position: absolute;
+  inset: 0;
+  background-color: #fff3d4;
+  background-image:
+    linear-gradient(90deg, #ffb45f30 50%, transparent 50%), linear-gradient(#ffb45f30 50%, transparent 50%);
+  background-size: 54px 54px;
+  clip-path: polygon(
+    evenodd,
+    0 0,
+    100% 0,
+    100% 100%,
+    0 100%,
+    0 0,
+    32px 96px,
+    1488px 96px,
+    1488px 915px,
+    32px 915px,
+    32px 96px,
+    0 0
+  );
+}
+.gameframe iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+}
+.gameframe {
+  position: absolute;
+  left: 32px;
+  top: 96px;
+  width: 1456px;
+  height: 819px;
+  outline: 7px solid #fffdf4;
+  box-shadow:
+    0 0 0 10px #a3603d,
+    0 7px 0 10px #d9955a;
+  pointer-events: none;
+}
+header {
+  height: 87px;
+  padding: 0 32px 0 24px;
+  position: absolute;
+  width: 100%;
+  display: flex;
+  align-items: center;
+}
+.pot {
+  width: 94px;
+  height: 82px;
+  transform: rotate(-4deg);
+  filter: drop-shadow(0 3px white);
+}
+.brand {
+  font-size: 48px;
+  letter-spacing: -2px;
+  font-weight: 950;
+  transform: rotate(-1.6deg);
+  color: #73412f;
+  white-space: nowrap;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 11px #fffdf4;
+  filter: drop-shadow(0 4px #daa069);
+  margin: 0 18px 6px 7px;
+}
+.brand b,
+.brand span {
+  color: #ed633a;
+  font-size: 55px;
+  font-weight: 950;
+}
+.brand i {
+  font-size: 37px;
+  font-style: normal;
+  margin: 0 4px;
+}
+.tag {
+  order: 2;
+  font-size: 24px;
+  letter-spacing: 1.5px;
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+  color: #875034;
+  white-space: nowrap;
+}
+.tag em {
+  font: bold italic 35px Arial;
+  color: var(--red);
+  margin-right: 6px;
+}
+.topic {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  font-size: 27px;
+  color: #75462d;
+  padding-left: 29px;
+  border-left: 3px dashed #d79e6f;
+  min-width: 0;
+  max-width: 710px;
+}
+.topic b {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 850;
+}
+.topic svg {
+  width: 40px;
+  flex: none;
+}
+.time {
+  order: 3;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: center;
+  width: 226px;
+  height: 61px;
+  border-radius: 35px;
+  background: #ee704a;
+  border: 4px solid #fffdf3;
+  color: white;
+  box-shadow: 0 3px #cb814e;
+  margin-left: 32px;
+}
+.time time {
+  font:
+    bold 42px/1 "Trebuchet MS",
+    sans-serif;
+  letter-spacing: 1px;
+}
+.time small {
+  font: bold 17px Arial;
+  align-self: flex-end;
+  margin-bottom: 9px;
+}
+.time svg {
+  width: 35px;
+}
+.chat {
+  position: absolute;
+  left: 1516px;
+  right: 23px;
+  top: 87px;
+  height: 411px;
+  background: #fffdf6;
+  border: 3px solid #826044;
+  border-radius: 29px;
+  overflow: hidden;
+  box-shadow: 0 6px #dba66b;
+}
+.chat-head {
+  display: flex;
+  align-items: center;
+  height: 65px;
+  gap: 12px;
+  justify-content: center;
+  background: #438678;
+  color: white;
+  font-size: 29px;
+  letter-spacing: 3px;
+  border-bottom: 3px solid #326d5b;
+}
+.chat-head svg {
+  width: 36px;
+}
+.chat-head span {
+  font: bold 16px "Trebuchet MS";
+  letter-spacing: 2px;
+  color: #dff1c4;
+  margin-top: 6px;
+}
+#comments {
+  position: absolute;
+  inset: 68px 17px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+.comment {
+  flex: none;
+  position: relative;
+  padding: 6px 0 6px 55px;
+  height: 108px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  justify-content: center;
+}
+.comment:nth-last-child(n + 4) {
+  display: none;
+}
+.comment + .comment {
+  border-top: 2px dashed #ead6b8;
+}
+.comment-author {
+  color: #ba603f;
+  font-size: 19px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 800;
+}
+.comment-text {
+  font-size: 24px;
+  line-height: 1.33;
+  font-weight: 800;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.comment:before {
+  content: "";
+  position: absolute;
+  top: 23px;
+  left: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #ffdeb3 url(icons.svg) 0 0/132px 44px;
+}
+.comment:nth-last-child(3n + 2):before {
+  background-position: -44px 0;
+  background-color: #d4eee1;
+}
+.comment:nth-last-child(3n + 2) .comment-author {
+  color: #357b70;
+}
+.comment:nth-last-child(3n + 1):before {
+  background-position: -88px 0;
+  background-color: #ffdbd6;
+}
+.comment:nth-last-child(3n + 1) .comment-author {
+  color: #bd5361;
+}
+.hello {
+  top: 69px;
+  height: 330px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  position: absolute;
+  width: 100%;
+  text-align: center;
+  font-size: 23px;
+  color: #9b785b;
+}
+#comments:not(:empty) + .hello {
+  display: none;
+}
+.sticker {
+  position: absolute;
+  line-height: 1;
+  color: #fead21;
+  -webkit-text-stroke: 5px white;
+  paint-order: stroke fill;
+  filter: drop-shadow(0 2px #d99055);
+}
+.a {
+  top: 544px;
+  right: 290px;
+  font-size: 71px;
+  transform: rotate(-14deg);
+}
+.b {
+  top: 600px;
+  right: 30px;
+  font-size: 69px;
+  color: var(--red);
+}
+.c {
+  top: 617px;
+  right: 350px;
+  font-size: 33px;
+}
+/* 透過モデルを胸元まで拡大し、髪や衣装はゲーム枠の外で切り抜く。 */
+#portrait {
+  position: absolute;
+  top: 493px;
+  left: 1706px;
+  width: 2550px;
+  height: 1434px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  filter: drop-shadow(0 0 5px #fffcf1) drop-shadow(0 5px 2px #67342032);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 30%, 41.7% 30%, 41.7% 0);
+}
+#avatar {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+}
+.bar {
+  position: absolute;
+  left: 24px;
+  top: 946px;
+  width: 1474px;
+  height: 116px;
+  border-radius: 34px;
+  border: 3px solid #b76747;
+  box-shadow: 0 5px #db945e;
+  display: flex;
+  align-items: center;
+  gap: 29px;
+  background: #fffdf6;
+  padding: 0 32px 0 17px;
+}
+.bar:after {
+  position: absolute;
+  content: "";
+  width: 26px;
+  height: 26px;
+  background: #fffdf6;
+  border-top: 3px solid #b76747;
+  border-right: 3px solid #b76747;
+  right: -16px;
+  top: 30px;
+  transform: skewY(-19deg) rotate(45deg);
+}
+.plate {
+  flex: none;
+  border-radius: 23px;
+  background: #eb7049;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 205px;
+  height: 78px;
+  gap: 15px;
+  color: #fff;
+  font-size: 34px;
+  font-weight: 900;
+  letter-spacing: 2px;
+}
+.voice {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.voice i {
+  width: 5px;
+  height: 12px;
+  border-radius: 5px;
+  background: #fff;
+}
+.voice i:nth-child(2),
+.voice i:nth-child(4) {
+  height: 23px;
+}
+.voice i:nth-child(3) {
+  height: 36px;
+}
+.idle {
+  flex: 1;
+  text-align: center;
+  color: #ab7154;
+  font-size: 30px;
+  letter-spacing: 2px;
+}
+.idle span {
+  color: #eda144;
+}
+#subtitle {
+  min-width: 0;
+  max-height: 104px;
+  overflow: hidden;
+  flex: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.bar:has(.visible) .idle {
+  display: none;
+}
+#subtitle:not(.visible) {
+  display: none;
+}
+#subtitle-text {
+  font-size: var(--size, 43px);
+  line-height: 1.23;
+  font-weight: 850;
+  letter-spacing: 0.4px;
+  overflow-wrap: anywhere;
+  text-align: center;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.motif {
+  display: block;
+  width: 132px;
+  height: 44px;
+  background: url(icons.svg) center/contain no-repeat;
+}
+.hello strong {
+  font-size: 23px;
+  letter-spacing: 3px;
+  color: #c05032;
+  border-bottom: 4px dotted #ffc481;
+}
+#question {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 27px;
+  line-height: 1.45;
+  max-width: 318px;
+  color: #684632;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.comment.leaving {
+  opacity: 0;
+  transition: opacity 0.34s;
+}

@@ -1,3 +1,4 @@
+using Medoz.Voicevox;
 using Medoz.AiTuber.Core;
 using Medoz.MultiLLMClient;
 
@@ -89,6 +90,8 @@ public class CommentaryLoop
     /// </summary>
     public async Task<string?> RunOnceAsync(CancellationToken ct = default)
     {
+        // A bad session configuration is fatal, unlike a transient synthesis failure.
+        ArgumentOutOfRangeException.ThrowIfNegative(_historyLimit);
         string comment;
         string turnId = Guid.NewGuid().ToString("N")[..12];
         Observe(o => o.TurnStarted(turnId, DateTimeOffset.Now));
@@ -125,6 +128,15 @@ public class CommentaryLoop
         }
 
         ModerationResult verdict = _filter.Check(comment, ModerationPurpose.Commentary);
+        string original = comment;
+        if (verdict.Allowed)
+        {
+            comment = EmotionTagParser.StripTags(comment);
+            verdict = _filter.Check(comment, ModerationPurpose.Commentary);
+            if (verdict.Allowed)
+                verdict = SentenceSplitter.Split(comment).Select(t => _filter.Check(t, ModerationPurpose.Commentary))
+                    .FirstOrDefault(v => !v.Allowed) ?? verdict;
+        }
         if (!verdict.Allowed)
         {
             // フィルタ違反・空・長すぎる・判定不能: 応答を破棄し履歴にも入れない (発話しない)
@@ -134,20 +146,13 @@ public class CommentaryLoop
             return null;
         }
 
-        // 安全な実況のみ履歴に積む (末尾 historyLimit 件に制限)
-        _history.Add(comment);
-        if (_history.Count > _historyLimit)
+        void Commit()
         {
-            _history.RemoveRange(0, _history.Count - _historyLimit);
-        }
-
-        if (_onSpeaking is not null)
-        {
-            _onSpeaking(comment);
-        }
-        else
-        {
-            Console.WriteLine($"{_displayName}: {comment}");
+            _history.Add(comment);
+            if (_history.Count > _historyLimit)
+                _history.RemoveRange(0, _history.Count - _historyLimit);
+            if (_onSpeaking is not null) _onSpeaking(comment);
+            else Console.WriteLine($"{_displayName}: {comment}");
         }
 
         using var speakCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -161,6 +166,7 @@ public class CommentaryLoop
             {
                 if (playbackStarted || playbackClosed) return;
                 playbackStarted = true;
+                Commit();
                 Observe(o => o.PlaybackStarted(turnId, DateTimeOffset.Now, comment));
             }
         }
@@ -172,11 +178,12 @@ public class CommentaryLoop
         {
             if (_speaker is IPlaybackAwareSpeaker awareSpeaker)
             {
-                await awareSpeaker.SpeakAsync(comment, OnPlaybackStarted, speakCts.Token);
+                await awareSpeaker.SpeakAsync(awareSpeaker is VoicevoxSpeaker ? original : comment, OnPlaybackStarted, speakCts.Token);
             }
             else
             {
                 await _speaker.SpeakAsync(comment, speakCts.Token);
+                Commit(); // --no-voice 等は表示成功時に確定
             }
             if (ClosePlayback())
             {

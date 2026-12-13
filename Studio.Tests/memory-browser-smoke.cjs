@@ -25,8 +25,8 @@ async function waitFor(check, timeout = 20000) {
   const server = net.createServer(); await new Promise(r => server.listen(0, "127.0.0.1", r));
   const port = server.address().port; await new Promise(r => server.close(r));
   const url = `http://127.0.0.1:${port}`;
-  const dll = path.join(root, "Studio/bin/Debug/net10.0-windows10.0.19041.0/Medoz.Studio.dll");
-  const child = spawn("dotnet", [dll], { cwd:dir, windowsHide:true, stdio:"ignore", env: { ...process.env,
+  const dll = path.join(root, "Studio/bin/Release/net10.0-windows10.0.19041.0/Medoz.Studio.dll");
+  const child = spawn("dotnet", [dll], { cwd:dir, windowsHide:true, stdio:"ignore", env: { ...process.env, AITUBER_DATA_DIR: path.join(dir, "data"), MEMORY_DB_KEY:"", MEMORY_DB_KEY_FILE:"", MEMORY_DB_ENCRYPTION:"0", PURUPURU_URL:"http://127.0.0.1:1",
     PERSONA_DIR:persona, STUDIO_PORT:String(port), LLM_PROVIDER:"claude", ANTHROPIC_API_KEY:"", GEMINI_API_KEY:"", OPENAI_API_KEY:"", YOUTUBE_API_KEY:"",
     VIEWER_MEMORY_ENABLED:"0", MEMORY_RETENTION_DAYS:"90", MEMORY_BACKUP_RETENTION_DAYS:"7", MEMORY_SNAPSHOT_INTERVAL_HOURS:"0", VOICEVOX_URL:"http://127.0.0.1:1" } });
   let browser; const results = [];
@@ -42,7 +42,17 @@ async function waitFor(check, timeout = 20000) {
     page.on("pageerror", e => errors.push(e.message));
     page.on("dialog", d => { if (d.type() !== "confirm") errors.push("Unexpected dialog " + d.message()); d.accept(); });
     const session = await (await context.request.get(url + "/api/session")).json();
-    const headers = { [session.header]:session.token };
+    const headers = { [session.header]:session.token, "X-Studio-Persona":"default" };
+    assert.equal((await context.request.get(url + "/api/memory")).status(), 403);
+    assert.equal((await context.request.post(url + "/api/memory/retention", {headers:{...headers,"X-Studio-Persona":"other"}})).status(), 409);
+    const tool = path.join(root, "MemoryTool/bin/Debug/net10.0/MemoryTool.dll");
+    assert.equal((await context.request.get(url + "/api/memory", {headers})).status(), 200);
+    await page.goto(url + "/memory.html");
+    await page.locator("#policy").filter({hasText:"MemoryTool init"}).waitFor();
+    assert.equal(fs.existsSync(path.join(memoryDir,"memory.sqlite3")), false);
+    const init = spawnSync("dotnet", [tool, "init", "--memory", path.join(memoryDir,"memory.json"), "--persona", "default"], {
+      cwd:dir, windowsHide:true, env:{...process.env, PERSONA_DIR:persona, MEMORY_DB_KEY:"", MEMORY_DB_KEY_FILE:"", MEMORY_DB_ENCRYPTION:"0"} });
+    assert.equal(init.status, 0);
     await page.goto(url + "/memory.html");
     await page.locator("article").first().waitFor();
     assert.match(await page.locator("#policy").innerText(), /default.*90.*無効/);
@@ -52,16 +62,16 @@ async function waitFor(check, timeout = 20000) {
     const backup = fs.readdirSync(memoryDir).find(n => n.includes(".migration-"));
     assert.equal(fs.readFileSync(path.join(memoryDir, backup),"utf8"),source);
     results.push("Legacy migration is visible with byte-identical source and verified backup");
-    const tool = path.join(root, "MemoryTool/bin/Debug/net10.0/MemoryTool.dll");
+
     const snapshot = spawnSync("dotnet", [tool, "backup", "--memory", path.join(memoryDir,"memory.json"), "--persona", "default"], {
-      windowsHide:true, encoding:"utf8", env:{...process.env, MEMORY_SNAPSHOT_INTERVAL_HOURS:"0", MEMORY_BACKUP_RETENTION_DAYS:"7"}
+      windowsHide:true, encoding:"utf8", env:{...process.env, PERSONA_DIR:persona, MEMORY_DB_KEY:"", MEMORY_DB_KEY_FILE:"", MEMORY_DB_ENCRYPTION:"0", MEMORY_SNAPSHOT_INTERVAL_HOURS:"0", MEMORY_BACKUP_RETENTION_DAYS:"7"}
     });
     assert.equal(snapshot.status, 0, snapshot.stderr);
     await page.locator("#reload").click();
     await waitFor(async () => /DBスナップショット 1件/.test(await page.locator("#policy").innerText()));
-    assert.equal((await (await context.request.get(url + "/api/memory")).json()).backups.snapshots,1);
+    assert.equal((await (await context.request.get(url + "/api/memory", {headers})).json()).backups.snapshots,1);
     results.push("Real local MemoryTool snapshot is shown in Studio backup status");
-    const list = await (await context.request.get(url + "/api/memory")).json();
+    const list = await (await context.request.get(url + "/api/memory", {headers})).json();
     const original = list.records[0];
     assert.equal((await context.request.delete(`${url}/api/memory/${original.id}?revision=${original.revision}`)).status(),403);
     assert.equal((await context.request.put(`${url}/api/memory/${original.id}`, { headers:{...headers,Origin:"https://example.invalid"},data:{} })).status(),403);
@@ -78,14 +88,14 @@ async function waitFor(check, timeout = 20000) {
     await card.locator("textarea").fill("nebula reviewed milestone");
     await card.getByRole("button",{name:"確認して承認"}).click();
     await waitFor(async () => /承認済み/.test(await page.locator("article").first().locator("h2").innerText()));
-    const reviewed = (await (await context.request.get(url + "/api/memory")).json()).records.find(r => r.id === created.id);
+    const reviewed = (await (await context.request.get(url + "/api/memory", {headers})).json()).records.find(r => r.id === created.id);
     assert.equal(reviewed.summary,"nebula reviewed milestone"); assert.equal(reviewed.status,1);
-    assert.equal((await (await context.request.get(url + "/api/memory")).json()).backups.snapshots,0);
+    assert.equal((await (await context.request.get(url + "/api/memory", {headers})).json()).backups.snapshots,0);
     assert.equal((await context.request.put(`${url}/api/memory/${created.id}`,{headers,data:{revision:created.revision,summary:"stale",audience:1,certainty:2,approve:true}})).status(),409);
     results.push("Operator can edit and approve a pending candidate; markup stays text and stale revisions return 409");
     await page.locator("article").first().getByRole("button",{name:"削除",exact:true}).click();
     await waitFor(async () => /削除済み/.test(await page.locator("article").first().locator("h2").innerText()));
-    const deleted = (await (await context.request.get(url + "/api/memory")).json()).records.find(r => r.id === created.id);
+    const deleted = (await (await context.request.get(url + "/api/memory", {headers})).json()).records.find(r => r.id === created.id);
     assert.equal(deleted.summary,""); assert.equal(deleted.subjectKey,null); assert.equal(deleted.status,2);
     results.push("UI deletion scrubs the stored payload and marks it deleted");
     assert.equal((await context.request.post(url + "/api/memory/candidates",{headers,data:{...candidate,viewer:{platform:"twitch",stableId:"12345"}}})).status(),400);
@@ -111,7 +121,7 @@ async function waitFor(check, timeout = 20000) {
     };
     await waitFor(() => readFixture().status === 2, 75000);
     assert.equal(readFixture().summary, "");
-    const maintenance = (await (await context.request.get(url + "/api/memory")).json()).maintenance;
+    const maintenance = (await (await context.request.get(url + "/api/memory", {headers})).json()).maintenance;
     assert.ok(new Date(maintenance.lastSucceededAt) >= new Date(expiresAt));
     assert.equal(maintenance.error, null);
     results.push("Hosted timer scrubs expired payload with speech stopped and no memory API reads; UI explains process-stopped behavior");

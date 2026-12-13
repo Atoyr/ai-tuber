@@ -5,7 +5,7 @@ using Medoz.AiTuber.Core;
 // Key material is never printed; only key ids (fingerprints) and file paths.
 if (args.Length == 0 || args.Contains("--help"))
 {
-    Console.WriteLine("MemoryTool backup|list|status [--memory <legacy memory.json path> --persona <slug>]");
+    Console.WriteLine("MemoryTool init|backup|list|status [--memory <legacy memory.json path> --persona <slug>]");
     Console.WriteLine("MemoryTool restore --snapshot <id.snapshot.json> --destination <NEW directory/memory.json> --persona <slug> [--snapshot-key-file <key file>]");
     Console.WriteLine("MemoryTool retention [--apply] [--memory <legacy memory.json path> --persona <slug>]");
     Console.WriteLine("  Expiry pass for when no app is running. Default is a read-only preview; --apply tombstones expired records.");
@@ -70,6 +70,14 @@ try
     if (supplied.ContainsKey("--memory") || supplied.ContainsKey("--persona"))
     {
         resolvedPersona = Require("--persona"); legacy = Require("--memory");
+        // An explicit path must not bypass the selected persona's policy on import or LLM export.
+        if (command == "init" || command == "semantic-review" && useLlm)
+        {
+            var package = PersonaPackage.Load(config.PersonaDir);
+            if (package.Manifest.Slug != resolvedPersona)
+                throw new ArgumentException("PERSONA_DIR must match --persona for import or external review.");
+            config = config.ApplyPersona(package.Manifest);
+        }
     }
     else
     {
@@ -83,9 +91,21 @@ try
     if (command == "encryption") return Encryption(sub!);
     if (command == "semantic-review") return await SemanticReview();
     if (command == "schedule") return Schedule();
-    if (command is not ("backup" or "list" or "status" or "retention")) throw new ArgumentException("Unknown command or incompatible option.");
+    if (command is not ("init" or "backup" or "list" or "status" or "retention")) throw new ArgumentException("Unknown command or incompatible option.");
     Allow("--memory", "--persona");
-    var store = new SqliteMemoryStore(legacy, personaId, config.Memory);
+    var store = new SqliteMemoryStore(legacy, personaId, config.Memory, new ModerationFilter(config.BannedWords));
+    if (command == "init") store.Initialize();
+    if (command is "status" or "init")
+    {
+        var status = store.BackupStatus();
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            store.PersonaId, store.DatabasePath, Exists = File.Exists(store.DatabasePath),
+            status.Snapshots, status.InvalidatedCopies, status.LegacySourcePreserved,
+            status.MigrationCopyPreserved, status.AutomaticSnapshotFailed, status.MigrationCleanupFailed
+        }, json));
+        return 0;
+    }
     if (command == "retention")
     {
         var preview = store.PreviewRetention();
@@ -235,7 +255,7 @@ try
         Allow("--memory", "--persona", "--limit");
         int limit = supplied.TryGetValue("--limit", out var l) ? int.TryParse(l, out var n) && n is >= 1 and <= 200 ? n : throw new ArgumentException("--limit must be 1-200.") : 20;
         if (apply && !useLlm) throw new ArgumentException("--apply requires --use-llm.");
-        var store = new SqliteMemoryStore(legacy, personaId, config.Memory);
+        var store = new SqliteMemoryStore(legacy, personaId, config.Memory, new ModerationFilter(config.BannedWords));
         if (!useLlm)
         {
             // Plan only: counts, no memory text, no network.
@@ -264,7 +284,7 @@ try
                 Allow("--memory", "--persona");
                 string? keyError = null;
                 SqliteMemoryStore store;
-                try { store = new SqliteMemoryStore(legacy, personaId, config.Memory); }
+                try { store = new SqliteMemoryStore(legacy, personaId, config.Memory, new ModerationFilter(config.BannedWords)); }
                 catch (MemoryKeyException ex)
                 {
                     keyError = ex.Message;

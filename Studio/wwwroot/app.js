@@ -385,7 +385,7 @@ function applyUnifiedStatus(unified) {
   if (!("turns" in unified)) return;
   const parts = [];
   if (unified.source) parts.push(`ソース: ${unified.source}`);
-  parts.push(unified.window ? `画面: ${unified.window}` : "画面: なし");
+  parts.push(unified.farm ? "牧場・ローカル AI" : unified.window ? `画面: ${unified.window}` : "画面: なし");
   if (unified.startedAt) parts.push(`開始: ${formatTime(unified.startedAt)}`);
   if (unified.screenStatus) parts.push(unified.screenStatus);
   if (unified.state === "Running") {
@@ -443,28 +443,31 @@ purupuruStopBtn.addEventListener("click", async () => {
 });
 
 /* 配信画面 (OBS ブラウザソース用) の URL をクリップボードへ */
-const overlayCopyBtn = qs("overlay-copy-btn");
+function bindOverlayCopy(buttonId, linkId) {
+  const button = qs(buttonId);
+  button.addEventListener("click", async () => {
+    const url = qs(linkId).href;
+    try {
+      await navigator.clipboard.writeText(url);
+      button.textContent = "コピーしました";
+    } catch {
+      button.textContent = url;
+    }
+    setTimeout(() => { button.textContent = "URLをコピー"; }, 2000);
+  });
+}
+bindOverlayCopy("overlay-copy-btn", "overlay-link");
+bindOverlayCopy("game-talk-copy-btn", "game-talk-link");
+bindOverlayCopy("farm-copy-btn", "farm-link");
 const potofuLive2dCopyBtn = qs("potofu-live2d-copy-btn");
 potofuLive2dCopyBtn.addEventListener("click", async () => {
-  const url = new URL("/potofu-live2d.html?obs=1", location.origin).toString();
+  const url = new URL("/avatar/live2d?obs=1", location.origin).toString();
   try {
     await navigator.clipboard.writeText(url);
     potofuLive2dCopyBtn.textContent = "コピーしました";
   } catch {
     potofuLive2dCopyBtn.textContent = url;
   }
-});
-overlayCopyBtn.addEventListener("click", async () => {
-  const url = new URL("/overlay", location.origin).toString();
-  try {
-    await navigator.clipboard.writeText(url);
-    overlayCopyBtn.textContent = "コピーしました";
-  } catch (_) {
-    overlayCopyBtn.textContent = url; // クリップボードが使えない場合は URL を出す
-  }
-  setTimeout(() => {
-    overlayCopyBtn.textContent = "URLをコピー";
-  }, 2000);
 });
 
 /* ==========================================================================
@@ -651,6 +654,9 @@ function wireSettingInput(input, group, key) {
     const res = await api.put("/api/settings", body);
     if (res.ok) {
       lastKnownValue = newValue;
+      const current = await api.get("/api/settings");
+      if (current.ok) renderOrigins(current.data.origins);
+      if (key === "personaDir") await refreshAvatar();
     } else {
       writeInputValue(input, lastKnownValue);
     }
@@ -684,6 +690,35 @@ function renderSecrets(secrets) {
   }
 }
 
+function renderOrigins(origins) {
+  const list = qs("setting-origins");
+  list.replaceChildren();
+  for (const [name, source] of Object.entries(origins || {})) {
+    const input = settingInputs[name] || nextSessionInputs[name];
+    const label = input?.labels?.[0]?.textContent || ({source:"コメント取得元", target:"取得対象"})[name] || name;
+    const row = document.createElement("div");
+    row.className = "app-row";
+    row.textContent = label + "　" + source;
+    if (source === "studio.json") {
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.className = "btn";
+      reset.textContent = "上書きを解除";
+      reset.dataset.reset = name;
+      reset.onclick = async () => {
+        const result = await apiRequest("DELETE", "/api/settings/" + encodeURIComponent(name));
+        if (result.ok) {
+          await loadSettings();
+          await loadDevices();
+          await refreshAvatar();
+        }
+      };
+      row.append(reset);
+    }
+    list.append(row);
+  }
+}
+
 async function loadSettings() {
   const res = await api.get("/api/settings");
   if (!res.ok || !res.data) return;
@@ -710,6 +745,7 @@ async function loadSettings() {
       liveTargetInput.value = nextSession.target;
     }
   }
+  renderOrigins(res.data.origins);
   renderSecrets(secrets);
 }
 
@@ -814,18 +850,28 @@ function connectEvents() {
  * 初期化
  * ========================================================================== */
 
+async function refreshAvatar() {
+  const result = await api.get("/api/overlay/config");
+  const ready = value => value ? "準備完了" : "未設定";
+  if (result.ok && result.data) {
+    const {sdkReady, modelReady, pngReady} = result.data;
+    qs("avatar-readiness").textContent = "SDK " + ready(sdkReady) + " ／ Live2D " + ready(modelReady) + " ／ PNG " + ready(pngReady);
+  }
+}
+
 async function init() {
   setConnectionState(false);
   await loadSessionToken();
   await refreshStatus();
   await loadSettings();
+  await refreshAvatar();
   await loadDevices();
   await loadWindows();
   connectEvents();
   // 実行中は運用状態 (観測値) を定期更新する。停止中・非表示のタブでは問い合わせない
   setInterval(() => {
     if (document.hidden) return;
-    const running = [badgeLive, badgeUnified].some((b) => b && /state-(running|starting|stopping)/.test(b.className));
+    const running = [badgeLive, badgeUnified, badgeCommentary].some((b) => b && /state-(running|starting|stopping)/.test(b.className));
     if (running) refreshStatus();
   }, 5000);
 }

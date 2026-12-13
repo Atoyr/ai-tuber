@@ -19,6 +19,9 @@ public sealed class BoundedCommentQueue : IDropCounter
 
     private readonly object _lock = new();
     private readonly Queue<Comment> _queue = new();
+    // Keep IDs after Drain so a reconnect or overlapping page cannot replay a comment.
+    private readonly HashSet<(string, string)> _seen = new();
+    private readonly Queue<(string, string)> _recent = new();
     private long _dropped;
 
     public int Capacity { get; }
@@ -51,6 +54,17 @@ public sealed class BoundedCommentQueue : IDropCounter
         }
         lock (_lock)
         {
+            if (normalized.Source is "twitch" or "youtube" && normalized.Id is { Length: > 0 } id)
+            {
+                var key = (normalized.Source, id);
+                if (id.Length > 512 || !_seen.Add(key))
+                {
+                    Interlocked.Increment(ref _dropped);
+                    return false;
+                }
+                _recent.Enqueue(key);
+                if (_recent.Count > Math.Max(Capacity, 1024)) _seen.Remove(_recent.Dequeue());
+            }
             _queue.Enqueue(normalized);
             while (_queue.Count > Capacity)
             {

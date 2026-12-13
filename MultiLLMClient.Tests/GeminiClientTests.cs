@@ -74,7 +74,8 @@ public class GeminiClientTests
 
         string url = handler.LastRequest!.RequestUri!.ToString();
         Assert.Contains("/models/gemini-2.5-flash:generateContent", url);
-        Assert.Contains($"key={ApiKey}", url);
+        Assert.DoesNotContain(ApiKey, url);
+        Assert.Equal(ApiKey, handler.LastRequest.Headers.GetValues("x-goog-api-key").Single());
     }
 
     [Fact]

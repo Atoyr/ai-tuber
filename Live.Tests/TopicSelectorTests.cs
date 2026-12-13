@@ -9,6 +9,20 @@ public class TopicSelectorTests
     private static ScreenFrame Frame(string id, DateTimeOffset at) => new(id, at, new byte[] { 1 });
 
     [Fact]
+    public void GameYieldsToQuestionsButStillGetsATurnDuringBusyChat()
+    {
+        var selector = new TopicSelector(new TopicSelectionOptions { MaxCommentsPerTurn = 1 }, T0);
+        selector.AddComments(Enumerable.Range(0, 4).Select(i => new Comment($"viewer{i}", "質問ですか？")), T0);
+        Assert.Equal(TopicKind.Paused, selector.Decide(T0, true, false, gameDue: true).Kind);
+        for (int i = 0; i < 3; i++)
+            Assert.Equal(TopicKind.Comments, selector.Decide(T0, false, false, gameDue: true).Kind);
+        Assert.Equal(TopicKind.Game, selector.Decide(T0, false, false, gameDue: true).Kind);
+        Assert.Equal(TopicKind.Comments, selector.Decide(T0, false, false).Kind);
+        Assert.Equal(TopicKind.None, selector.Decide(T0, false, false).Kind);
+        Assert.Equal(TopicKind.FreeTalk, selector.Decide(T0.AddMinutes(1), false, false).Kind);
+    }
+
+    [Fact]
     public void コメントがあればコメントを選び_無ければ画面_どちらも無ければフリートーク()
     {
         var selector = new TopicSelector(new TopicSelectionOptions { FreetalkAfterSec = 45 }, T0);

@@ -13,13 +13,17 @@ public sealed class SessionDependencies
     {
         CreateAudioSink = device => new OwnedAudioSink(new AudioPlayer(device, onAudioLevel));
         CreateSpeaker = (config, device, speakerId) => new VoicevoxSpeaker(new VoicevoxClient(config.VoicevoxUrl),
-            new AudioPlayer(device, onAudioLevel), speakerId, new EmotionStyleMap(speakerId, config.EmotionStyleIds));
+            new AudioPlayer(device, onAudioLevel), speakerId, new EmotionStyleMap(speakerId, config.StylesFor(speakerId)));
     }
+    public TimeSpan? StopResponseTimeout { get; init; }
     public Func<AppConfig> LoadConfig { get; init; } = AppConfig.LoadFromEnvironment;
     public Func<ActivityRuntime, string, IChatClient> CreateChatClient { get; init; }
         = (runtime, model) => runtime.CreateChatClient(model);
     public Func<AppConfig, ISynthesizer> CreateSynthesizer { get; init; }
         = config => new VoicevoxSynthesizer(new VoicevoxClient(config.VoicevoxUrl));
+    public Func<IChatClient> CreateFarmClient { get; init; } = () => new Unified.FarmAiClient();
+    public Func<AppConfig, ISynthesizer> CreateFarmSynthesizer { get; init; }
+        = config => FarmGame.LocalSynthesizer(config.VoicevoxUrl);
     public Func<string, IAudioSink> CreateAudioSink { get; init; }
     public Func<AppConfig, string, IWindowCapture> CreateCapture { get; init; }
         = (config, window) => WindowCaptureFactory.Create(config.CaptureMethod, window, config.MaxImageWidth);

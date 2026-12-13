@@ -37,6 +37,11 @@ public sealed class SessionCoordinator
         get { lock (_lock) { return _current?.Owner; } }
     }
 
+    public ActivityRuntime? ActiveRuntime
+    {
+        get { lock (_lock) { return _current?.Runtime; } }
+    }
+
     /// <summary>リースを取得する。他のセッションが使用中なら 409。</summary>
     public SessionLease Acquire(string owner)
     {
@@ -75,6 +80,7 @@ public sealed class SessionCoordinator
         "live" => "配信セッション",
         "commentary" => "ゲーム実況",
         "unified" => "統合セッション",
+        "farm" => "牧場の実況",
         _ => owner,
     };
 
@@ -99,6 +105,7 @@ public sealed class SessionLease : IDisposable
     }
 
     public string Owner { get; }
+    internal volatile ActivityRuntime? Runtime;
 
     public void Dispose()
     {

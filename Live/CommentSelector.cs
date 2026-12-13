@@ -45,5 +45,5 @@ public sealed class CommentSelector
     }
 
     private static bool IsQuestion(string? message)
-        => !string.IsNullOrEmpty(message) && (message.Contains('?') || message.Contains('?'));
+        => !string.IsNullOrEmpty(message) && (message.Contains('?') || message.Contains('？'));
 }

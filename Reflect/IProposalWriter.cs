@@ -25,7 +25,21 @@ public sealed class FileProposalWriter : IProposalWriter
     {
         Directory.CreateDirectory(_directory);
         string path = Path.Combine(_directory, now.ToString("yyyyMMdd-HHmmss") + ".md");
-        File.WriteAllText(path, markdown);
+        FileStream stream;
+        for (int suffix = 1; ; suffix++)
+        {
+            try
+            {
+                stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                break;
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                path = Path.Combine(_directory, $"{now:yyyyMMdd-HHmmss}-{suffix}.md");
+            }
+        }
+        using (stream)
+        using (var writer = new StreamWriter(stream)) writer.Write(markdown);
         return path;
     }
 }

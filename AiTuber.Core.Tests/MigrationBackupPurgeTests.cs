@@ -18,7 +18,7 @@ public sealed class MigrationBackupPurgeTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(Legacy)!);
         File.WriteAllText(Legacy, "{\"recent_tweets\":[\"original\"]}");
         var store = new SqliteMemoryStore(Legacy, "test");
-        store.LoadLegacy();
+        store.Initialize();
         string backup = Assert.Single(Directory.GetFiles(Path.GetDirectoryName(Legacy)!, "*.migration-*.bak"));
         Assert.True(store.BackupStatus().MigrationCopyPreserved);
         return (store, backup);
@@ -77,7 +77,7 @@ public sealed class MigrationBackupPurgeTests : IDisposable
         Assert.Equal(backup, Raw(store, "SELECT value FROM metadata WHERE key='backup_purge_pending'"));
 
         var next = new SqliteMemoryStore(Legacy, "test");
-        next.ReviewList();
+        next.ApplyRetention();
 
         Assert.False(File.Exists(backup));
         Assert.Equal("", Raw(next, "SELECT value FROM metadata WHERE key='backup_purge_pending'"));
@@ -94,7 +94,7 @@ public sealed class MigrationBackupPurgeTests : IDisposable
         File.WriteAllText(backup, "operator-modified");
 
         var next = new SqliteMemoryStore(Legacy, "test");
-        next.ReviewList();
+        next.ApplyRetention();
 
         Assert.Equal("operator-modified", File.ReadAllText(backup));
         Assert.True(next.BackupStatus().MigrationCleanupFailed);

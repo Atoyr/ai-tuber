@@ -36,6 +36,7 @@ public sealed partial class SqliteMemoryStore
     /// Only registered, unchanged snapshots are eligible for managed removal.</summary>
     public MemorySnapshot CreateSnapshot()
     {
+        using var writeLease = AcquireWriter();
         using var c = Open();
         return CreateSnapshot(c);
     }

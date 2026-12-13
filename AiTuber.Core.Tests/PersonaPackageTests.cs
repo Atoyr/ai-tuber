@@ -283,4 +283,42 @@ public class PersonaPackageTests : IDisposable
         var ex = Assert.Throws<PersonaLoadException>(() => PersonaPackage.Load(_personaDir));
         Assert.Contains("大きすぎます", ex.Message);
     }
+    [Fact]
+    public void RejectsInvalidSlugAndAmbiguousEmotionKeys()
+    {
+        WriteManifest(ValidManifest.Replace("\"test\"", "\"test\\n\""));
+        Assert.Throws<PersonaLoadException>(() => PersonaPackage.Load(_personaDir));
+        WriteManifest(ValidManifest.Replace("\"fun\"", "\"joy\""));
+        Assert.Throws<PersonaLoadException>(() => PersonaPackage.Load(_personaDir));
+    }
+
+    [Fact]
+    public void ModePromptRejectsDirectoryAndAbsoluteAliasesEvenIfFileExists()
+    {
+        var package = PersonaPackage.Load(_personaDir);
+        foreach (var alias in new[] { "./live_system.md", @".\live_system.md", "../live_system.md",
+                                     Path.Combine(_personaDir, "live_system.md"), "persona.json" })
+            Assert.Throws<PersonaLoadException>(() => package.LoadModePrompt(alias));
+        Assert.Equal("配信モードの指示。", package.LoadModePrompt("live_system.md"));
+    }
+
+    [Theory]
+    [InlineData("../bad.model3.json")]
+    [InlineData("C:/outside.model3.json")]
+    [InlineData("/absolute.model3.json")]
+    [InlineData("assets/live2d/bad.js")]
+    public void RejectsInvalidAvatarPaths(string path)
+    {
+        WriteManifest(ValidManifest.Replace("\"voice\":", "\"avatar\":{\"type\":\"live2d\",\"live2dModel\":\"" + path + "\"},\"voice\":"));
+        Assert.Throws<PersonaLoadException>(() => PersonaPackage.Load(_personaDir));
+    }
+
+    [Fact]
+    public void ExpressionOnlyTagRemainsAvailableWithoutChangingSpeakerStyles()
+    {
+        WriteManifest(ValidManifest.Replace("\"voice\":", "\"avatar\":{\"type\":\"live2d\",\"expressionMap\":{\"Happy\":\"smile\"}},\"voice\":"));
+        var config = new AppConfig().ApplyPersona(PersonaPackage.Load(_personaDir).Manifest);
+        Assert.Contains("happy", config.AllowedEmotions!);
+        Assert.False(config.EmotionStyleIds.ContainsKey("happy"));
+    }
 }

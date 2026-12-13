@@ -1,11 +1,13 @@
 "use strict";
 let offset = 0;
+let persona;
 const el = id => document.getElementById(id);
 const statuses = ["保留", "承認済み", "削除済み"];
 const certainties = ["不明", "報告された内容", "推測", "確認済み"];
 async function request(method, path, body) {
   const headers = { "Content-Type": "application/json" };
-  if (method !== "GET") {
+  {
+    if (method !== "GET") headers["X-Studio-Persona"] = persona;
     const response = await fetch("/api/session", { cache: "no-store" });
     if (!response.ok) throw new Error("操作トークンを取得できませんでした。");
     const session = await response.json();
@@ -32,10 +34,14 @@ function selection(parent, label, values, selected) {
 }
 async function load() {
   const data = await request("GET", `/api/memory?offset=${offset}`);
+  persona = data.persona;
   const policy = data.policy;
   el("policy").textContent = `ペルソナ: ${data.persona} / 保持 ${policy.retentionDays}日 / 視聴者別記憶: ${policy.viewerMemoryEnabled ? "有効 — " + policy.viewerNotice + " / 削除: " + policy.viewerDeletionInstructions : "無効"}`;
+  if (!data.initialized && data.legacySourcePreserved) {
+    el("policy").textContent += " / 旧 JSON は未移行です。原本を退避し、同じ人格と保存先で MemoryTool init を実行してください。";
+  }
   if (data.maintenance) {
-    el("policy").textContent += ` / Studio実行中は約${data.maintenance.intervalSeconds}秒ごとに期限処理 (配信停止中も継続)。アプリ終了中はタイマー停止、次回アクセスで期限処理`;
+    el("policy").textContent += ` / Studio実行中は約${data.maintenance.intervalSeconds}秒ごとに期限処理 (配信停止中も継続)。アプリ終了中はタイマー停止、次回の書込みまたは保守で期限処理`;
     if (data.maintenance.error) el("policy").textContent += " / 期限処理に失敗: 次回再試行。保存先・バックアップを確認してください";
   }
   if (data.backups) {

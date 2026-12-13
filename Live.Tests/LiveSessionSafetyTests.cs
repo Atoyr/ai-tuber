@@ -68,7 +68,65 @@ public class LiveSessionSafetyTests : IDisposable
     }
 
     [Fact]
-    public async Task RecalledReplyCannotResurrectDeletedMemoryInLaterHistoryOrSummary()
+    public async Task ConsecutiveRejectedTurnsAtCapacityKeepThePreviousTwelvePairs()
+    {
+        var chat = new FakeChatClient();
+        var h = Create(chat, ["blockedword"]);
+        await using var session = h.Session;
+        using var cts = new CancellationTokenSource();
+        Task run = session.RunAsync(cts.Token);
+        try
+        {
+            for (int i = 1; i <= 18; i++)
+            {
+                bool reject = i is >= 13 and <= 15;
+                chat.StreamFactory = _ => [reject ? "blockedword" : "ok."];
+                Task completed = reject ? WaitForEvent<ReplySkipped>(session) : WaitForEvent<ReplySpoken>(session);
+                h.Enqueue(new("viewer", $"turn-{i}."));
+                await completed;
+                var request = chat.StreamCalls.Last();
+                Assert.Equal(Math.Min(i - 1, 12) * 2 + 1, request.Length);
+                for (int j = 0; j < request.Length; j++)
+                    Assert.Equal(j % 2 == 0 ? "user" : "assistant", request[j].Role);
+                Assert.Contains($"turn-{Math.Max(1, i - 15)}.", request[0].Content);
+                if (i >= 16)
+                    Assert.DoesNotContain(request, m => m.Content.Contains("turn-13."));
+            }
+        }
+        finally { cts.Cancel(); await run.WaitAsync(Timeout); }
+    }
+
+    [Fact]
+    public void ReconnectSuppressesRecentSourceIdsEvenAfterDrain()
+    {
+        var queue = new BoundedCommentQueue();
+        var first = new Comment("viewer", "hello") { Id = "a", Source = "youtube" };
+        Assert.True(queue.Enqueue(first));
+        Assert.Single(queue.Drain(2));
+        Assert.False(queue.Enqueue(first));
+        Assert.True(queue.Enqueue(first with { Source = "twitch" }));
+        Assert.True(queue.Enqueue(first with { Id = null }));
+        Assert.True(queue.Enqueue(first with { Id = null }));
+    }
+
+    [Fact]
+    public void UnreadableMemoryWarnsWithoutLeakingDetails()
+    {
+        var h = Create(new FakeChatClient(), []);
+        string db = h.Memory.Store.DatabasePath;
+        Directory.CreateDirectory(Path.GetDirectoryName(db)!);
+        File.WriteAllText(db, "sensitive");
+        var warnings = new List<string>();
+        var request = MemoryContext.ForTurn(h.Memory, [new("user", "hello")], [new("viewer", "hello")], warnings.Add);
+        Assert.Equal("hello", Assert.Single(request).Content);
+        Assert.DoesNotContain("sensitive", Assert.Single(warnings));
+    }
+
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("expire")]
+    [InlineData("restrict")]
+    public async Task RecalledReplyIsIsolatedAfterRevocation(string change)
     {
         var chat = new FakeChatClient { StreamFactory = _ => ["nebula milestone."] };
         var h = Create(chat, []);
@@ -81,13 +139,27 @@ public class LiveSessionSafetyTests : IDisposable
         h.Enqueue(new("viewer", "nebula"));
         await spoken;
         Assert.Contains("hidden fact", chat.StreamCalls[0].Last().Content);
-        h.Memory.Store.Delete(approved.Id, approved.Revision);
+        if (change == "delete") h.Memory.Store.Delete(approved.Id, approved.Revision);
+        else if (change == "expire")
+        {
+            using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Pooling=False;Data Source=" + h.Memory.Store.DatabasePath);
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE memories SET expires=0, document=json_set(document,'$.ExpiresAt','1970-01-01T00:00:00Z') WHERE id=$id";
+            command.Parameters.AddWithValue("$id", approved.Id);
+            Assert.Equal(1, command.ExecuteNonQuery());
+        }
+        else h.Memory.Store.Review(approved.Id, approved.Revision, approved.Summary,
+            MemoryAudience.Reflect, approved.Certainty, true);
         chat.StreamFactory = _ => ["New reply."];
         var second = WaitForEvent<ReplySpoken>(session, e => e.Text == "New reply.");
         h.Enqueue(new("viewer", "cooking"));
         await second;
+        var third = WaitForEvent<ReplySpoken>(session);
+        h.Enqueue(new("viewer", "nebula"));
+        await third;
         cts.Cancel(); await run.WaitAsync(Timeout);
-        string later = string.Join(" ", chat.StreamCalls[1].Select(m => m.Content));
+        string later = string.Join(" ", chat.StreamCalls.Skip(1).SelectMany(x => x).Select(m => m.Content));
         Assert.DoesNotContain("hidden fact", later);
         Assert.DoesNotContain("nebula milestone", later);
         Assert.All(chat.GenerateCalls, call => Assert.DoesNotContain("nebula milestone", string.Join(" ", call.Select(m => m.Content))));
@@ -329,5 +401,24 @@ public class LiveSessionSafetyTests : IDisposable
         public void Start(CancellationToken ct) => throw new InvalidOperationException("接続できません");
         public IReadOnlyList<Comment> Drain(int max) => Array.Empty<Comment>();
         public void Dispose() { }
+    }
+
+    [Theory]
+    [InlineData("先に安全。死[joy]ね")]
+    [InlineData("死\n[joy]ね")]
+    [InlineData("090-1234-\n[joy]5678")]
+    public async Task TransformedRejectionHappensBeforeAnySynthesis(string generated)
+    {
+        var h = Create(new FakeChatClient { StreamFactory = _ => [generated] }, ["死ね"]);
+        await using var _ = h.Session;
+        var skipped = WaitForEvent<ReplySkipped>(h.Session);
+        using var cts = new CancellationTokenSource();
+        var run = h.Session.RunAsync(cts.Token);
+        h.Enqueue(new Comment("viewer", "090-1111-2222"));
+        await skipped;
+        cts.Cancel();
+        await run.WaitAsync(Timeout);
+        Assert.Empty(h.Synth.Segments);
+        Assert.DoesNotContain(h.Events, e => e is CommentsPicked or ReplySpoken);
     }
 }

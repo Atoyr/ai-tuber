@@ -44,7 +44,7 @@ public sealed class StudioRequestGuard
     public static bool IsSafeMethod(string method)
         => HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method);
 
-    public GuardDecision Evaluate(string method, string? host, string? origin, string? secFetchSite, string? token)
+    public GuardDecision Evaluate(string method, string? host, string? origin, string? secFetchSite, string? token, bool sensitive = false)
     {
         if (string.IsNullOrEmpty(host) || !_allowedHosts.Contains(host))
         {
@@ -58,7 +58,7 @@ public sealed class StudioRequestGuard
         {
             return GuardDecision.Deny("クロスサイト要求は受け付けません");
         }
-        if (!IsSafeMethod(method) && !FixedTimeEquals(token, Token))
+        if ((sensitive || !IsSafeMethod(method)) && !FixedTimeEquals(token, Token))
         {
             return GuardDecision.Deny("操作トークンがありません (画面を再読み込みしてください)");
         }
@@ -84,7 +84,8 @@ public sealed class StudioRequestGuard
             request.Host.HasValue ? request.Host.Value : null,
             request.Headers.Origin.ToString() is { Length: > 0 } o ? o : null,
             request.Headers["Sec-Fetch-Site"].ToString() is { Length: > 0 } s ? s : null,
-            request.Headers[TokenHeader].ToString() is { Length: > 0 } t ? t : null);
+            request.Headers[TokenHeader].ToString() is { Length: > 0 } t ? t : null,
+            sensitive: request.Path.StartsWithSegments("/api/memory"));
         if (!decision.Allowed)
         {
             context.Response.StatusCode = decision.StatusCode;

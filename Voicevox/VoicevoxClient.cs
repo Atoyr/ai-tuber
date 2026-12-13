@@ -6,6 +6,7 @@ namespace Medoz.Voicevox;
 /// </summary>
 public class VoicevoxClient
 {
+    private static readonly HttpClient DefaultHttp = new() { Timeout = TimeSpan.FromSeconds(60) };
     private readonly HttpClient _httpClient;
     private readonly string _baseUrl;
 

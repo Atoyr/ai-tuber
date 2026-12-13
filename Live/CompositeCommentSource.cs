@@ -61,6 +61,21 @@ public sealed class CompositeCommentSource : ICommentSource, IDropCounter, IComm
     /// <summary>各ソースの破棄件数の合計。</summary>
     public long DroppedCount => _sources.OfType<IDropCounter>().Sum(s => s.DroppedCount);
 
+    public async Task StartAsync(CancellationToken ct)
+    {
+        foreach (var source in _sources) await source.StartAsync(ct);
+    }
+
+    public async ValueTask StopAsync()
+    {
+        foreach (var source in _sources)
+        {
+            if (source is ICommentSourceDiagnostics diagnostics) diagnostics.Notice -= Forward;
+            try { await source.StopAsync(); }
+            catch { /* Continue closing independent sources. */ }
+        }
+    }
+
     public void Dispose()
     {
         foreach (var source in _sources)

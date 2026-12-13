@@ -31,13 +31,14 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
 
     private readonly GraphicsCaptureItem _item;
     private readonly IDirect3DDevice _device;
+    private readonly WindowFinder.Target _target;
     private readonly int _maxWidth;
     private bool _disposed;
 
     public string TargetTitle { get; }
 
     /// <summary>
-    /// タイトルに <paramref name="titleFragment"/> を含む最初の可視ウィンドウを対象にする。
+    /// タイトルに <paramref name="titleFragment"/> を含む一意な可視ウィンドウを対象にする。
     /// 見つからなければ候補一覧付きの <see cref="InvalidOperationException"/> (PrintWindow 版と同じ UX)。
     /// </summary>
     public WgcWindowCapture(string titleFragment, int maxWidth = 800)
@@ -52,6 +53,7 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
         _maxWidth = maxWidth;
         (IntPtr hWnd, string title) = WindowFinder.Find(titleFragment);
         TargetTitle = title;
+        _target = new(hWnd, titleFragment);
         _item = CreateItemForWindow(hWnd);
         _device = Interop.CreateDirect3DDevice();
     }
@@ -64,7 +66,10 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
     public byte[] CaptureJpeg()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return CaptureJpegAsync().GetAwaiter().GetResult();
+        _target.Validate();
+        var jpeg = CaptureJpegAsync().GetAwaiter().GetResult();
+        _target.Validate();
+        return jpeg;
     }
 
     private async Task<byte[]> CaptureJpegAsync()
@@ -140,7 +145,8 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
 
         Guid iid = GraphicsCaptureItemIid;
         IntPtr itemPtr = interop.CreateForWindow(hWnd, ref iid);
-        return GraphicsCaptureItem.FromAbi(itemPtr);
+        try { return GraphicsCaptureItem.FromAbi(itemPtr); }
+        finally { if (itemPtr != IntPtr.Zero) Marshal.Release(itemPtr); }
     }
 
     public void Dispose()

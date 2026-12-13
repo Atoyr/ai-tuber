@@ -128,7 +128,7 @@ public sealed class MemorySnapshotTests : IDisposable
     [Fact]
     public async Task OnlineSnapshotsAreConsistentWhileIndependentConnectionsAppend()
     {
-        var store = Store(); store.ReviewList();
+        var store = Store(); store.Initialize();
         var snapshots = new System.Collections.Concurrent.ConcurrentQueue<MemorySnapshot>();
         await Task.WhenAll(
             Task.Run(() => { var memory = new SharedMemory(Path.Combine(_dir, "source", "memory.json"), 10000, "test"); for (int i = 0; i < 40; i++) memory.AddTweet($"writer-a-{i}"); }),

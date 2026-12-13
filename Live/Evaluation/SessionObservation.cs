@@ -22,6 +22,7 @@ public sealed class SessionObservation : IDisposable
     private readonly LinkedList<RecordedEvent> _events = new();
     private readonly LogRedactor _redactor;
     private readonly SessionRecordWriter? _writer;
+    private readonly bool _omitText;
     private readonly Func<DateTimeOffset> _clock;
     private long _droppedFromMemory;
 
@@ -37,8 +38,9 @@ public sealed class SessionObservation : IDisposable
 
     /// <param name="recordPath">JSONL の保存先。null なら記録せずメモリ上の観測だけ行う。</param>
     public SessionObservation(SessionRecordHeader header, string? recordPath = null, LogRedactor? redactor = null,
-                              Func<DateTimeOffset>? clock = null)
+                              Func<DateTimeOffset>? clock = null, bool? omitText = null)
     {
+        _omitText = omitText ?? (Environment.GetEnvironmentVariable("SESSION_RECORD_OMIT_TEXT") == "1");
         Header = header ?? throw new ArgumentNullException(nameof(header));
         _redactor = redactor ?? LogRedactor.Default;
         _clock = clock ?? (() => DateTimeOffset.Now);
@@ -120,6 +122,7 @@ public sealed class SessionObservation : IDisposable
         try
         {
             recorded = Map(liveEvent, _redactor);
+            if (_omitText && recorded is not null) recorded = recorded with { Text = null, Detail = null };
         }
         catch
         {

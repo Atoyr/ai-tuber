@@ -7,6 +7,8 @@ namespace Medoz.Setup;
 
 public partial class MainWindow : Window
 {
+    private SetupSettings _loaded = new();
+
     public MainWindow()
     {
         InitializeComponent();
@@ -15,12 +17,14 @@ public partial class MainWindow : Window
 
     private void LoadFromEnvironment()
     {
-        var s = SetupStore.LoadCurrent();
+        var s = _loaded = SetupStore.LoadCurrent();
 
         // LLM
         SelectProvider(s.LlmProvider);
         AnthropicKeyBox.Password = s.AnthropicApiKey;
         ClaudeModelBox.Text = s.ClaudeModel;
+        YouTubeKeyBox.Password = s.YouTubeApiKey;
+        CubismSdkBox.Text = s.CubismSdkDir;
         GeminiKeyBox.Password = s.GeminiApiKey;
         GeminiModelBox.Text = s.GeminiModel;
         OpenAIKeyBox.Password = s.OpenAIApiKey;
@@ -143,7 +147,7 @@ public partial class MainWindow : Window
         LoadFromEnvironment();
     }
 
-    private void SaveButton_Click(object sender, RoutedEventArgs e)
+    private async void SaveButton_Click(object sender, RoutedEventArgs e)
     {
         var s = CollectValues(out var validationError);
         if (validationError is not null)
@@ -165,15 +169,33 @@ public partial class MainWindow : Window
             return;
         }
 
-        var report = SetupStore.Save(s, opts);
+        SaveButton.IsEnabled = false;
+        SetupStore.SaveReport report;
+        try { report = await Task.Run(() => SetupStore.Save(s, opts, _loaded)); }
+        finally { SaveButton.IsEnabled = true; }
         if (report.HasErrors)
         {
             StatusText.Text = "保存に失敗しました: " + string.Join(" / ", report.Errors);
             return;
         }
 
+        if (opts.SaveLlm) _loaded.YouTubeApiKey = s.YouTubeApiKey;
+        if (opts.SaveApps) _loaded.CubismSdkDir = s.CubismSdkDir;
+        if (opts.SaveVoicevox)
+        {
+            _loaded.SpeakerId = s.SpeakerId;
+            _loaded.VoicevoxUrl = s.VoicevoxUrl;
+            _loaded.OutputDeviceName = s.OutputDeviceName;
+        }
+        if (opts.SaveX)
+        {
+            _loaded.XConsumerKey = s.XConsumerKey;
+            _loaded.XConsumerSecret = s.XConsumerSecret;
+            _loaded.XAccessToken = s.XAccessToken;
+            _loaded.XAccessTokenSecret = s.XAccessTokenSecret;
+        }
         var msg = string.Join("  |  ", report.Messages);
-        StatusText.Text = msg + "  ※ 反映は次回起動する Live/Chat/PostX から。";
+        StatusText.Text = msg + "  ※ 反映は次回起動する Live/Chat/TwitterBot から。";
     }
 
     private SetupSettings CollectValues(out string? validationError)
@@ -184,6 +206,8 @@ public partial class MainWindow : Window
             LlmProvider = GetSelectedProvider(),
             AnthropicApiKey = AnthropicKeyBox.Password,
             ClaudeModel = ClaudeModelBox.Text?.Trim() ?? "",
+            YouTubeApiKey = YouTubeKeyBox.Password,
+            CubismSdkDir = CubismSdkBox.Text.Trim(),
             GeminiApiKey = GeminiKeyBox.Password,
             GeminiModel = GeminiModelBox.Text?.Trim() ?? "",
             OpenAIApiKey = OpenAIKeyBox.Password,
@@ -214,7 +238,7 @@ public partial class MainWindow : Window
             }
         }
 
-        if (SkipVoicevox.IsChecked != true)
+        if (SkipVoicevox.IsChecked != true && !string.IsNullOrWhiteSpace(SpeakerIdBox.Text))
         {
             if (!int.TryParse(SpeakerIdBox.Text, out int sid) || sid < 0)
             {
@@ -226,6 +250,13 @@ public partial class MainWindow : Window
 
         if (SkipApps.IsChecked != true)
         {
+            if (s.CubismSdkDir.Length > 0 && s.CubismSdkDir != _loaded.CubismSdkDir &&
+                (!System.IO.Path.IsPathFullyQualified(s.CubismSdkDir) ||
+                 !System.IO.File.Exists(System.IO.Path.Combine(s.CubismSdkDir, "Core", "live2dcubismcore.min.js"))))
+            {
+                validationError = "Core/live2dcubismcore.min.js を含む SDK フォルダーを絶対パスで指定してください。";
+                return s;
+            }
             if (!string.IsNullOrEmpty(s.VoicevoxExePath) && !System.IO.File.Exists(s.VoicevoxExePath))
             {
                 validationError = $"VOICEVOX の exe が見つかりません: {s.VoicevoxExePath}";

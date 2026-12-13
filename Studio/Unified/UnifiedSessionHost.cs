@@ -19,7 +19,8 @@ public sealed record UnifiedStatus(
     string? PersonaName,
     DateTimeOffset? StartedAt,
     AvatarStatus? Avatar,
-    UnifiedSessionStats? Stats);
+    UnifiedSessionStats? Stats,
+    bool Farm = false);
 
 /// <summary>
 /// Studio 内で統合セッション (コメント + 画面を単一の発話経路で扱う <see cref="UnifiedSession"/>) を管理する。
@@ -50,6 +51,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
     private string? _personaName;
     private DateTimeOffset? _startedAt;
     private bool _faulted;
+    private bool _farm;
     private Task? _captureDrainTask;
     private volatile SessionObservation? _observation;
     private volatile LlmUsageMeter? _usage;
@@ -96,14 +98,15 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
             string state = _stopTask is not null ? nameof(SessionState.Stopping)
                 : _session?.State.ToString() ?? (_faulted ? nameof(SessionState.Faulted) : nameof(SessionState.Stopped));
             return new UnifiedStatus(state, _source, _window, _session is null ? null : _personaName, _startedAt,
-                                     _session?.AvatarStatus, _session?.Stats());
+                                     _session?.AvatarStatus, _session?.Stats(), _farm);
         }
     }
 
     /// <summary>
     /// 統合セッションを開始する。window が空ならコメントのみ (画面実況なし)。二重開始・他セッション実行中は 409、設定不備は 400。
     /// </summary>
-    public UnifiedStatus Start(string? source, string? target, string? window, string? game, bool avatarEnabled)
+    public UnifiedStatus Start(string? source, string? target, string? window, string? game, bool avatarEnabled,
+                               Func<GameSnapshot>? farm = null)
     {
         lock (_lock)
         {
@@ -116,7 +119,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
             SessionLease lease = _coordinator.Acquire("unified");
             try
             {
-                return StartLocked(source ?? "manual", target, window, game, avatarEnabled, lease);
+                return StartLocked(source ?? "manual", target, window, game, avatarEnabled, lease, farm);
             }
             catch (LiveSessionHostException)
             {
@@ -132,7 +135,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
     }
 
     private UnifiedStatus StartLocked(string source, string? target, string? window, string? game, bool avatarEnabled,
-                                      SessionLease lease)
+                                      SessionLease lease, Func<GameSnapshot>? farm)
     {
         _observation?.Dispose();
         _observation = null;
@@ -140,16 +143,20 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
         var studio = _settings.Current();
         config = config with { LlmProvider = studio.LlmProvider ?? config.LlmProvider };
 
+        bool local = farm is not null;
+        if (local && (!string.IsNullOrWhiteSpace(window) || !string.IsNullOrWhiteSpace(game)))
+            throw new LiveSessionHostException(400, "牧場の AI 実況と画面取得は同時に使えません。");
         LlmProviderContract contract;
         try
         {
-            contract = LlmProviderContracts.For(config.LlmProvider, config.LlmVision);
+            contract = local ? new LlmProviderContract("potofu-local", false, false, false, "25秒", "再試行なし")
+                             : LlmProviderContracts.For(config.LlmProvider, config.LlmVision);
         }
         catch (ArgumentException ex)
         {
             throw new LiveSessionHostException(400, ex.Message);
         }
-        if (string.IsNullOrEmpty(config.LlmApiKey))
+        if (!local && string.IsNullOrEmpty(config.LlmApiKey))
         {
             throw new LiveSessionHostException(400,
                 $"環境変数 {config.LlmApiKeyEnvName} が未設定です (LLM_PROVIDER={config.LlmProvider})");
@@ -176,8 +183,9 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
         try
         {
             commentSource = CreateCommentSource(normalizedSource, target, config, manual);
-            var client = _dependencies.CreateChatClient(runtime, effective.LlmModel);
-            AttachUsage(client, config.LlmProvider, effective.LlmModel, Warn);
+            var client = local ? _dependencies.CreateFarmClient() : _dependencies.CreateChatClient(runtime, effective.LlmModel);
+            if (local) Interlocked.Exchange(ref _usage, null)?.Dispose();
+            else AttachUsage(client, config.LlmProvider, effective.LlmModel, Warn);
             var livePersona = runtime.CreatePersona(client);
             Persona? screenPersona = null;
             IScreenSource? screen = null;
@@ -198,6 +206,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
                 screen = new WindowScreenSource(capture);
             }
             sink = _dependencies.CreateAudioSink(effective.OutputDevice);
+            avatarEnabled &= !local;
             adapter = avatarEnabled ? _dependencies.CreateAvatarAdapter(config) : null;
             avatar = new AvatarSync(adapter, avatarEnabled,
                 onStatus: status => Emit(new AvatarStatusChanged(DateTimeOffset.Now, status)));
@@ -205,29 +214,35 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
 
             var options = new UnifiedSessionOptions
             {
-                TickSec = effective.CommentBatchSec,
+                TickSec = local ? Math.Min(0.8, effective.CommentBatchSec) : effective.CommentBatchSec,
                 CaptureIntervalSec = effective.CaptureIntervalSec,
                 SpeakerId = effective.SpeakerId,
+                StyleSpeakerId = config.SpeakerId,
+                AllowedEmotions = config.AllowedEmotions,
                 EmotionStyleIds = config.EmotionStyleIds,
                 Paused = effective.Paused,
                 Topics = new TopicSelectionOptions
                 {
+                    MaxCommentsPerTurn = local ? 1 : 5,
                     FreetalkAfterSec = effective.FreetalkAfterSec,
                     FreetalkEnabled = effective.FreetalkEnabled,
                     ScreenMinIntervalSec = effective.CaptureIntervalSec,
                 },
             };
             var session = new UnifiedSession(options, commentSource, screen, livePersona, screenPersona,
-                runtime.CreateFilter(), runtime.CreateMemory(), _dependencies.CreateSynthesizer(config), sink, avatar,
-                contract, config.HistoryTurns, config.CommentaryHistoryLimit,
-                commentaryMaxTokens: config.CommentaryMaxTokens);
-            _observation = StudioObservation.Create("unified", runtime, effective, "unified", normalizedSource, Emit,
+                runtime.CreateFilter(), local ? null : runtime.CreateMemory(),
+                local ? _dependencies.CreateFarmSynthesizer(config) : _dependencies.CreateSynthesizer(config), sink, avatar,
+                contract, local ? 4 : config.HistoryTurns, config.CommentaryHistoryLimit,
+                commentaryMaxTokens: config.CommentaryMaxTokens, game: farm);
+            _observation = local ? null : StudioObservation.Create("unified", runtime, effective, "unified", normalizedSource, Emit,
                 withScreen ? ["live_system.md", "game_system.md"] : ["live_system.md"]);
             session.EventRaised += Emit;
 
             var cts = new CancellationTokenSource();
+            lease.Runtime = runtime;
             _lease = lease;
             _session = session;
+            _farm = local;
             _manual = manual;
             _sink = sink;
             _capture = capture;
@@ -249,7 +264,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
                 }
             });
             return new UnifiedStatus(nameof(SessionState.Starting), _source, _window, _personaName, _startedAt,
-                                     avatar.Status, null);
+                                     avatar.Status, null, local);
         }
         catch
         {
@@ -286,10 +301,11 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
     }
 
     /// <summary>停止する (配信メモ保存まで待つ)。二重停止は同じ処理を待つ。期限超過時は資源を強制解放して Faulted。</summary>
-    public Task<UnifiedStatus> StopAsync()
+    public Task<UnifiedStatus> StopAsync(bool farmOnly = false)
     {
         lock (_lock)
         {
+            if (farmOnly && !_farm) throw new LiveSessionHostException(409, "牧場の AI 実況は停止中です。");
             if (_stopTask is not null)
             {
                 return _stopTask;
@@ -301,46 +317,40 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
             var session = _session;
             var cts = _cts!;
             var runTask = _runTask;
-            _stopTask = Task.Run(() => StopCoreAsync(session, cts, runTask));
+            var cleanup = Task.Run(() => StopCoreAsync(session, cts, runTask));
+            _stopTask = StopResponse.WaitAsync(cleanup, _dependencies.StopResponseTimeout ?? StopTimeout, () =>
+            {
+                Emit(new SessionNotice(DateTimeOffset.Now, "error",
+                    "停止処理が続いています。終了まで再開できません。応答が戻らない場合は Studio を再起動してください。"));
+                return Status();
+            });
             return _stopTask;
         }
     }
 
     private async Task<UnifiedStatus> StopCoreAsync(UnifiedSession session, CancellationTokenSource cts, Task? runTask)
     {
-        bool timedOut = false;
         try
         {
-            cts.Cancel();
-            if (runTask is not null)
-            {
-                try
-                {
-                    await runTask.WaitAsync(StopTimeout);
-                }
-                catch (TimeoutException)
-                {
-                    timedOut = true;
-                    Emit(new SessionNotice(DateTimeOffset.Now, "error",
-                        $"停止が {StopTimeout.TotalSeconds:0} 秒を超えたため、資源を強制的に解放しました"));
-                }
-            }
+            try { cts.Cancel(); }
+            finally { if (runTask is not null) await runTask; }
         }
         finally
         {
-            bool faulted = timedOut || session.State == SessionState.Faulted;
+            bool faulted = session.State == SessionState.Faulted;
             session.EventRaised -= Emit;
             try
             {
-                await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+                await session.DisposeAsync();
             }
             catch (Exception ex)
             {
                 Emit(new SessionNotice(DateTimeOffset.Now, "error", $"コメントソース・アバター連携の破棄に失敗: {ex.Message}"));
             }
+            // The session has already emitted its terminal state. Do not block Status on device disposal.
+            try { (_sink as IDisposable)?.Dispose(); } catch { }
             lock (_lock)
             {
-                try { (_sink as IDisposable)?.Dispose(); } catch { }
                 var capture = _capture;
                 // Never dispose a native capture while CaptureJpeg is still touching it.
                 var previousCaptureDrain = _captureDrainTask;
@@ -354,6 +364,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
                 _sink = null;
                 _capture = null;
                 _session = null;
+                _farm = false;
                 _manual = null;
                 _cts = null;
                 _runTask = null;
@@ -361,27 +372,25 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
                 _window = null;
                 _startedAt = null;
                 _faulted = faulted;
+                cts.Dispose();
+                _observation?.Dispose();
                 _lease?.Dispose();
                 _lease = null;
                 _stopTask = null;
             }
-            if (!timedOut)
-            {
-                cts.Dispose();
-            }
-            Emit(new SessionStateChanged(DateTimeOffset.Now, faulted ? SessionState.Faulted : SessionState.Stopped));
-            _observation?.Dispose();
+            // StudioStateNotifier reads Status() in the callback. Notify after releasing the lease.
+            Notify(new SessionStateChanged(DateTimeOffset.Now, faulted ? SessionState.Faulted : SessionState.Stopped));
         }
         return Status();
     }
 
     /// <summary>UI からのテストコメント注入。</summary>
-    public void InjectComment(string author, string text)
+    public void InjectComment(string author, string text, bool farmOnly = false)
     {
         ManualCommentSource? manual;
         lock (_lock)
         {
-            manual = _stopTask is null ? _manual : null;
+            manual = _stopTask is null && (!farmOnly || _farm) ? _manual : null;
         }
         if (manual is null)
         {
@@ -419,6 +428,15 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
     private void Emit(LiveEvent evt)
     {
         _observation?.Observe(evt); // 例外を投げない
+        if (evt is SessionStateChanged { State: SessionState.Stopped or SessionState.Faulted })
+        {
+            lock (_lock) { if (_stopTask is not null) return; }
+        }
+        Notify(evt);
+    }
+
+    private void Notify(LiveEvent evt)
+    {
         try { _onEvent(evt); }
         catch { /* UI の障害で停止処理を壊さない */ }
     }
@@ -440,7 +458,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
             {
             }
         }
-        _observation?.Dispose(); // 期限超過の強制停止でも記録ファイルを閉じる
+        lock (_lock) { if (_stopTask is null) _observation?.Dispose(); }
     }
 
     /// <summary><see cref="IWindowCapture"/> を Live の <see cref="IScreenSource"/> として使う。</summary>

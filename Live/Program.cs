@@ -217,6 +217,8 @@ var options = new LiveSessionOptions
     CommentBatchSec = config.CommentBatchSec,
     FreetalkAfterSec = config.FreetalkAfterSec,
     SpeakerId = config.SpeakerId,
+    StyleSpeakerId = config.SpeakerId,
+    AllowedEmotions = config.AllowedEmotions,
     EmotionStyleIds = config.EmotionStyleIds,
 };
 await using var session = new LiveSession(

@@ -36,3 +36,51 @@ test('playback levels drive mouth and timeout, invalid data, disconnect and disp
   dispose();
   assert.equal(values.length, count);
 });
+
+test('expressions follow the active segment and reset on timeout, disconnect and disposal', () => {
+  const handlers = {};
+  const source = {addEventListener: (name, fn) => { handlers[name] = fn; }, close() {}};
+  let value, timeout;
+  const dispose = connectPotofuMouth(() => {}, {
+    makeSource: () => source, expression: name => { value = name; },
+    setTimeout(fn) { timeout = fn; return 1; }, clearTimeout() { timeout = null; },
+  });
+  const send = (name, segment) => handlers[name]({data: JSON.stringify({utteranceId:'u', segment, emotion:'joy'})});
+  send('subtitle', 2);
+  send('subtitle-end', 1);
+  assert.equal(value, 'joy');
+  send('subtitle-end', 2);
+  assert.equal(value, 'neutral');
+  send('subtitle', 3);
+  timeout();
+  assert.equal(value, 'neutral');
+  send('subtitle', 4);
+  source.onerror();
+  assert.equal(value, 'neutral');
+  send('subtitle', 5);
+  dispose();
+  assert.equal(value, 'neutral');
+});
+
+test('late, duplicated and mismatched playback levels do not reopen the mouth', () => {
+  const handlers = {};
+  const source = {addEventListener(name, fn) { handlers[name] = fn; }, close() {}};
+  let mouth;
+  const dispose = connectPotofuMouth(v => { mouth = v; }, {makeSource: () => source, expression() {}});
+  const speech = {utteranceId: 'u', segment: 2};
+  const send = (event, data) => handlers[event]({data: JSON.stringify({...speech, ...data})});
+  const frame = {level: 0.1, at: new Date().toISOString(), sequence: 5};
+  send('subtitle', {});
+  send('audio-level', {...frame, segment: 1});
+  send('audio-level', {...frame, at: 'invalid'});
+  send('audio-level', {...frame, at: new Date(Date.now() - 5000).toISOString()});
+  assert.equal(mouth, 0);
+  send('audio-level', frame);
+  assert.equal(mouth, 1);
+  send('audio-level', {...frame, level: 0});
+  assert.equal(mouth, 1);
+  send('subtitle-end', {});
+  send('audio-level', {...frame, sequence: 6});
+  assert.equal(mouth, 0);
+  dispose();
+});

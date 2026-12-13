@@ -30,25 +30,31 @@ public class TweetGenerator
     }
 
     /// <summary>生成に成功したツイート本文、または全試行が失敗した場合は null</summary>
-    public async Task<string?> GenerateAsync(DateTime now, CancellationToken ct = default)
+    public async Task<string?> GenerateAsync(DateTime now, CancellationToken ct = default, bool preview = false)
     {
         for (int attempt = 0; attempt < _maxAttempts; attempt++)
         {
             // Python版と同様、毎回メモリを読み直してコンテキストと重複判定に使う
-            var context = _memory.ForTopic(MemoryAudience.Tweet, _topic);
+            var context = _memory.ForTopic(MemoryAudience.Tweet, _topic, readOnly: preview);
+            if (!context.HistoryAvailable || !context.RecallAvailable)
+            {
+                Console.Error.WriteLine("履歴または記憶の取得に失敗したため生成を中止しました。");
+                return null;
+            }
             MemoryData memory = context.History;
             var messages = new List<ChatMessage>
             {
                 new("user", TweetMessages.BuildContext(memory, now) + context.ReferencePrompt),
             };
 
-            string raw = await _persona.GenerateAsync(messages, maxTokens: 300, ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(90));
+            string raw = await _persona.GenerateAsync(messages, maxTokens: 300, deadline.Token);
 
             string? text = TweetMessages.ParseTweet(raw);
             if (text is null)
             {
-                string preview = raw.Length > 80 ? raw[..80] : raw;
-                Console.WriteLine($"[retry] JSONパース失敗: {preview}");
+                Console.WriteLine("[retry] JSONパース失敗");
                 continue;
             }
             if (TweetMessages.CountLength(text) > _maxLength)
@@ -59,7 +65,7 @@ public class TweetGenerator
             ModerationResult verdict = _filter.Check(text, ModerationPurpose.Tweet);
             if (!verdict.Allowed)
             {
-                Console.WriteLine($"[retry] フィルタに掛かった ({verdict.Reason}): {text}");
+                Console.WriteLine("[retry] 出力審査で拒否");
                 continue;
             }
             if (memory.RecentTweets.Contains(text))

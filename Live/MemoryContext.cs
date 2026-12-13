@@ -7,7 +7,8 @@ public static class MemoryContext
 {
     /// <summary>Attach recall to a temporary request only, never to rolling history. Viewer facts cannot
     /// leak into later turns or another viewer's batch; ambiguous/multiple identities get generic recall.</summary>
-    public static List<ChatMessage> ForTurn(SharedMemory memory, IReadOnlyList<ChatMessage> history, IReadOnlyList<Comment> comments)
+    public static List<ChatMessage> ForTurn(SharedMemory memory, IReadOnlyList<ChatMessage> history, IReadOnlyList<Comment> comments,
+        Action<string>? warn = null)
     {
         var request = history.ToList();
         if (request.Count == 0) return request;
@@ -15,10 +16,17 @@ public static class MemoryContext
         if (comments.Count == 0) return request;
         ViewerIdentity? viewer = comments.Count == 1 && comments[0].Source is "twitch" or "youtube" && comments[0].ViewerId is { Length: > 0 } id
             ? new ViewerIdentity(comments[0].Source!, id) : null;
-        // Viewer recall gets an isolated request: an assistant can repeat recalled private facts in its answer,
-        // so prior assistant turns must not be forwarded when viewer memory is enabled.
-        if (memory.Store.Policy.ViewerMemoryEnabled) request = [request[^1]];
-        string context = memory.Store.RecallPrompt(new MemoryRecall(string.Join(" ", comments.Select(c => c.Message)), MemoryAudience.Live, viewer));
+        string context;
+        try
+        {
+            context = memory.Store.RecallPrompt(new MemoryRecall(
+                string.Join(" ", comments.Select(c => c.Message)), MemoryAudience.Live, viewer), throwOnError: true);
+        }
+        catch (Exception)
+        {
+            warn?.Invoke("記憶の取得に失敗しました。このターンは想起なしで続けます。");
+            return request;
+        }
         if (context.Length > 0) request[^1] = request[^1] with { Content = request[^1].Content + context };
         return request;
     }

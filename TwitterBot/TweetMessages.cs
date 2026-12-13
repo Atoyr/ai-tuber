@@ -61,7 +61,7 @@ public static class TweetMessages
         }
 
         // Python版: raw.replace("```json", "").replace("```", "").strip()
-        string cleaned = raw.Replace("```json", "").Replace("```", "").Trim();
+        string cleaned = ModelJson.Unwrap(raw);
 
         try
         {

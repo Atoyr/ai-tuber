@@ -253,11 +253,11 @@ public class AppConfigTests
     }
 
     [Fact]
-    public void ApplyPersona_KeepsDefaultEmotionStyles_WhenPersonaMapEmpty()
+    public void ApplyPersona_DisablesStyles_WhenPersonaMapEmpty()
     {
         var applied = new AppConfig().ApplyPersona(Manifest(styles: new()));
 
-        Assert.Equal(new AppConfig().EmotionStyleIds, applied.EmotionStyleIds);
+        Assert.Empty(applied.EmotionStyleIds);
     }
 
     [Fact]
@@ -267,5 +267,16 @@ public class AppConfigTests
 
         // エンジン共通セットは外せない + ペルソナ固有分が追加される (重複は1つに)
         Assert.Equal(new[] { "死ね", "殺す", "http://", "@", "追加ワード" }, applied.BannedWords);
+    }
+
+    [Fact]
+    public void StyleMapRestoresOnlyOnOriginalSpeaker()
+    {
+        var config = new AppConfig().ApplyPersona(Manifest(5, new() { ["joy"] = 10 }));
+        Assert.Empty(config.StylesFor(22));
+        Assert.Contains("joy", config.AllowedEmotions!);
+        Assert.Equal(10, config.StylesFor(5)["joy"]);
+        Assert.Throws<ArgumentException>(() => AppConfig.ResolveDataDirectory("relative"));
+        Assert.DoesNotContain("not-printed", (config with { XAccessToken = "not-printed" }).ToString());
     }
 }

@@ -15,6 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\AiTuber.Core\Medoz.AiTuber.Core.csproj" />
     <ProjectReference Include="..\X\Medoz.X.csproj" />
   </ItemGroup>
 

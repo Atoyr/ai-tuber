@@ -46,14 +46,18 @@ public static class LiveSpeech
             {
                 currentEmotion = parsed.Emotion; // 先頭文で決めた感情を以降のタグ無し文にも適用する
             }
-            if (parsed.Text.Length == 0)
+            string body = EmotionTagParser.StripTags(parsed.Text);
+            if (body.Length == 0)
             {
                 continue; // タグだけの文 (読み上げる本文が無い) はスキップ
             }
 
             int styleId = styleMap.Resolve(currentEmotion);
-            spokenText.Append(parsed.Text);
-            yield return new SpeechSegment(parsed.Text, styleId);
+            if (!filter.Check(body, ModerationPurpose.LiveSpeech).Allowed ||
+                !filter.Check(spokenText.ToString() + body, ModerationPurpose.LiveSpeech).Allowed)
+                throw new FilterViolationException("");
+            spokenText.Append(body);
+            yield return new SpeechSegment(body, styleId);
         }
     }
 }

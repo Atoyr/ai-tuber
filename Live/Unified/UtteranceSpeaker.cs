@@ -53,14 +53,14 @@ public sealed partial class UtteranceSpeaker
                 }
                 else
                 {
-                    anomalies?.Add($"感情タグ [{parsed.Emotion}] は未定義のため neutral で発話しました");
+                    anomalies?.Add("感情タグが未定義のため neutral で発話しました");
                     current = AvatarSync.Neutral;
                 }
             }
             string text = parsed.Text;
             if (StrayTagRegex().IsMatch(text))
             {
-                anomalies?.Add($"文中の感情タグを読み上げから除外しました: {text}");
+                anomalies?.Add("文中の感情タグを読み上げから除外しました");
                 text = StrayTagRegex().Replace(text, string.Empty).Trim();
             }
             if (text.Length == 0)
@@ -105,7 +105,7 @@ public sealed partial class UtteranceSpeaker
                 case PlaybackPhase.Started:
                     lock (gate) { started[p.Index] = p.Segment.Text; }
                     _avatar.OnPlaybackStarted(emotion);
-                    _raise(new SubtitleStarted(DateTimeOffset.Now, utteranceId, p.Index, p.Segment.Text, _avatar.Normalize(emotion)));
+                    _raise(new SubtitleStarted(DateTimeOffset.Now, utteranceId, p.Index, p.Segment.Text, emotion));
                     break;
                 case PlaybackPhase.Completed:
                     _avatar.OnPlaybackEnded();

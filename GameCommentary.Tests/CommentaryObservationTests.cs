@@ -51,11 +51,15 @@ public sealed class CommentaryObservationTests : IDisposable
     public async Task 再生前の合成失敗は失敗_再生後の失敗は部分発話として記録する()
     {
         var before = new Recorder();
-        await Loop(new AwareSpeaker { FailBeforeStart = true }, before).RunOnceAsync();
+        var failed = Loop(new AwareSpeaker { FailBeforeStart = true }, before);
+        await failed.RunOnceAsync();
+        Assert.Empty(failed.History);
         Assert.Equal(["start", "turn:failed"], before.Steps);
 
         var after = new Recorder();
-        await Loop(new AwareSpeaker { FailAfterStart = true }, after).RunOnceAsync();
+        var interrupted = Loop(new AwareSpeaker { FailAfterStart = true }, after);
+        await interrupted.RunOnceAsync();
+        Assert.Equal("敵が来た!", Assert.Single(interrupted.History));
         Assert.Equal(["start", "playback", "end:failed", "turn:partial"], after.Steps);
         Assert.Equal("failure", after.FailureKind);
     }
