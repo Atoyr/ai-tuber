@@ -50,6 +50,7 @@ public class ManagedAppTests
         public Task<string?> TryGetVersionAsync(string url, CancellationToken ct)
             => Task.FromResult(Version);
 
+        public TaskCompletionSource? Pause;
         public Task DelayAsync(TimeSpan delay, CancellationToken ct)
         {
             DelayCallCount++;
@@ -57,7 +58,7 @@ public class ManagedAppTests
             {
                 Version = VersionAfterDelay;
             }
-            return Task.CompletedTask;
+            return Pause?.Task.WaitAsync(ct) ?? Task.CompletedTask;
         }
     }
 
@@ -127,6 +128,20 @@ public class ManagedAppTests
 
         Assert.Equal(AppState.RunningExternal, status.State);
         Assert.Equal("0.20.0", status.Version);
+    }
+
+    [Fact]
+    public async Task ConcurrentStartsShareOneChildProcess()
+    {
+        var runner = new FakeProcessRunner { BecomeAliveAfterDelays = 1, Pause = new() };
+        var app = new ManagedApp(runner, HttpConfig("C:/vv/run.exe"));
+        var first = app.StartAsync(CancellationToken.None);
+        var second = app.StartAsync(CancellationToken.None);
+        Assert.False(second.IsCompleted);
+        runner.Pause.SetResult();
+        var statuses = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(statuses, s => Assert.Equal(AppState.Running, s.State));
+        Assert.Equal(1, runner.StartCallCount);
     }
 
     // --- 起動成功 ---

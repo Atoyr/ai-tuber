@@ -1,89 +1,55 @@
-﻿using System;
-using System.Threading.Tasks;
-using Microsoft.Extensions.Configuration;
+﻿using Medoz.AiTuber.Core;
 using Medoz.X;
-using DotNetEnv;
 
-namespace PostX;
-
-class Program
+try
 {
-    static async Task Main(string[] args)
+    DotNetEnv.Env.NoClobber().Load();
+    var config = AppConfig.LoadFromEnvironment();
+    var package = PersonaPackage.Load(config.PersonaDir);
+    config = config.ApplyPersona(package.Manifest);
+    var memory = new SharedMemory(config.MemoryPathFor(package.Manifest.Slug), config.RecentTweetsKeep,
+        package.Manifest.Slug, config.Memory, new ModerationFilter(config.BannedWords));
+    var log = new PublishLog(PublishLog.PathFor(config, package.Manifest.Slug));
+    if (PublishCli.Handle(args, log, "tweet", Console.Out, memory) is int exit) return exit;
+    if (args.Length != 0) return 1;
+    Console.WriteLine(config.TweetDryRun ? "プレビュー用の本文を入力してください。" : "X に実投稿する本文を入力してください。");
+    var message = Console.ReadLine()?.Trim();
+    if (string.IsNullOrWhiteSpace(message) || !new ModerationFilter(config.BannedWords)
+        .Check(message, ModerationPurpose.Tweet).Allowed)
     {
-        try
-        {
-            // .envファイルを読み込む
-            Env.Load();
-
-            // 設定を構築
-            var configuration = new ConfigurationBuilder()
-                .AddEnvironmentVariables()
-                .Build();
-
-            // OAuth 1.0a認証情報を取得
-            var consumerKey = configuration["X_CONSUMER_KEY"];
-            var consumerSecret = configuration["X_CONSUMER_SECRET"];
-            var accessToken = configuration["X_ACCESS_TOKEN"];
-            var accessTokenSecret = configuration["X_ACCESS_TOKEN_SECRET"];
-
-            var clientId = configuration["X_CLIENT_ID"];
-            var clientSecret = configuration["X_CLIENT_SECRET"];
-
-            // 認証情報が設定されているか確認
-            if (string.IsNullOrEmpty(consumerKey) || string.IsNullOrEmpty(consumerSecret) ||
-                string.IsNullOrEmpty(accessToken) || string.IsNullOrEmpty(accessTokenSecret))
-            {
-                Console.WriteLine("エラー: OAuth 1.0a認証情報が設定されていません。");
-                Console.WriteLine(".envファイルに以下の変数を設定してください:");
-                Console.WriteLine("X_CONSUMER_KEY, X_CONSUMER_SECRET, X_ACCESS_TOKEN, X_ACCESS_TOKEN_SECRET");
-                return;
-            }
-
-            // XClientをOAuth 1.0a認証情報で初期化
-            // var xClient = new XClient(consumerKey, consumerSecret, accessToken, accessTokenSecret);
-            var xClient = new XClient(clientId!, clientSecret!);
-            var token = await xClient.AuthzAsync((url) =>
-            {
-                Console.WriteLine("以下のURLにアクセスして認証を行ってください:");
-                Console.WriteLine(url);
-            });
-
-            // ユーザーにメッセージの入力を促す
-            Console.WriteLine("Xに投稿するメッセージを入力してください (280文字以内):");
-            var message = Console.ReadLine();
-
-            if (string.IsNullOrEmpty(message))
-            {
-                Console.WriteLine("メッセージが入力されていません。プログラムを終了します。");
-                return;
-            }
-
-            Console.WriteLine("投稿中...");
-
-            // メッセージを投稿
-            var response = await xClient.PostTweetAsync(message);
-
-            // 結果を表示
-            if (response.IsSuccess)
-            {
-                Console.WriteLine("投稿に成功しました！");
-                Console.WriteLine($"ステータスコード: {response.StatusCode}");
-                Console.WriteLine($"レスポンス: {response.Content}");
-            }
-            else
-            {
-                Console.WriteLine("投稿に失敗しました。");
-                Console.WriteLine($"ステータスコード: {response.StatusCode}");
-                Console.WriteLine($"エラー: {response.Content}");
-            }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"エラーが発生しました: {ex.Message}");
-            if (ex.InnerException != null)
-            {
-                Console.WriteLine($"内部エラー: {ex.InnerException.Message}");
-            }
-        }
+        Console.Error.WriteLine("本文が投稿条件を満たしていません。");
+        return 1;
     }
+    if (config.TweetDryRun)
+    {
+        Console.WriteLine($"[DRY RUN] {message}");
+        return 0;
+    }
+    var id = Environment.GetEnvironmentVariable("X_CLIENT_ID");
+    var secret = Environment.GetEnvironmentVariable("X_CLIENT_SECRET");
+    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(secret))
+    {
+        Console.Error.WriteLine("対話認可には X_CLIENT_ID と X_CLIENT_SECRET が必要です。");
+        return 1;
+    }
+    var context = memory.ForTopic(MemoryAudience.Tweet, readOnly: false);
+    if (!context.HistoryAvailable || !context.RecallAvailable || context.History.RecentTweets.Contains(message)) return 1;
+    if (log.Unresolved("tweet").Count != 0) return 3;
+    using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+    var client = new XClient(id, secret);
+    await client.AuthzAsync(Console.WriteLine, deadline.Token);
+    var outcome = await new PublishCoordinator(log, "tweet").PublishWithIdAsync(message, false, async token =>
+    {
+        var result = await client.PostTweetAsync(message, token);
+        if (result.IsSuccess) return result.Content!.Id;
+        if (result.StatusCode is >= 400 and < 500) throw new PublishRejectedException("投稿拒否");
+        throw new InvalidOperationException("公開結果不明");
+    }, deadline.Token, memory, message);
+    Console.WriteLine($"{outcome.Message} {outcome.OperationId}");
+    return outcome.ExitCode;
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"処理を中止しました ({ex.GetType().Name})。本番では --publish-status を確認してください。");
+    return 1;
 }

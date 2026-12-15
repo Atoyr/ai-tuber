@@ -12,6 +12,7 @@ public class YouTubeCommentSourceTests
     private sealed class FakeHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+        public List<string> Keys { get; } = new();
         public List<string> RequestedUrls { get; } = new();
 
         public FakeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
@@ -21,6 +22,7 @@ public class YouTubeCommentSourceTests
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            Keys.Add(request.Headers.GetValues("x-goog-api-key").Single());
             RequestedUrls.Add(request.RequestUri!.ToString());
             return Task.FromResult(_responder(request));
         }
@@ -153,6 +155,8 @@ public class YouTubeCommentSourceTests
         Assert.Equal("CHAT_ID_123", chatId);
         Assert.Contains("videos?part=liveStreamingDetails", handler.RequestedUrls[0]);
         Assert.Contains("id=VIDEO", handler.RequestedUrls[0]);
+        Assert.DoesNotContain("KEY", handler.RequestedUrls[0]);
+        Assert.Equal("KEY", handler.Keys[0]);
     }
 
     [Fact]
@@ -298,5 +302,57 @@ public class YouTubeCommentSourceTests
         Assert.True(page.PollingIntervalMillis > 0); // 既定値にフォールバック
         Assert.Null(page.NextPageToken);
         Assert.Empty(page.Comments);
+    }
+
+    private sealed class WaitingHandler : HttpMessageHandler
+    {
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Exited, Released;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            Entered.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, ct); return new(); }
+            finally { Exited = true; }
+        }
+        protected override void Dispose(bool disposing) { Released = Exited; base.Dispose(disposing); }
+    }
+
+    [Fact]
+    public async Task StopDuringDiscoveryCancelsBeforeReleasingTransport()
+    {
+        var handler = new WaitingHandler();
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        Task start = source.StartAsync(default);
+        await handler.Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await source.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+        Assert.True(handler.Released);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Gone)]
+    [InlineData(HttpStatusCode.BadRequest)]
+    public async Task ExpiredCursorStartsFreshAndTerminalFailureStopsPolling(HttpStatusCode terminal)
+    {
+        int n = 0;
+        var handler = new FakeHandler(req => (++n) switch
+        {
+            1 => Json("""{"items":[{"liveStreamingDetails":{"activeLiveChatId":"CHAT"}}]}"""),
+            2 => Json("""{"nextPageToken":"expired","pollingIntervalMillis":1}"""),
+            3 => Json("{}", HttpStatusCode.BadRequest),
+            4 => Json("""{"items":[{"snippet":{"displayMessage":"past"}}],"pollingIntervalMillis":1}"""),
+            _ => Json("{}", terminal),
+        });
+        using var source = new YouTubeCommentSource("VIDEO", "KEY", handler);
+        var notices = new ConcurrentQueue<CommentSourceNotice>();
+        source.Notice += notices.Enqueue;
+        await source.StartAsync(default);
+        await PollingTask(source).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Contains("pageToken=expired", handler.RequestedUrls[2]);
+        Assert.DoesNotContain("pageToken", handler.RequestedUrls[3]);
+        Assert.Empty(source.Drain(10));
+        Assert.Contains(notices, notice => notice.PossibleGap);
+        Assert.Equal("error", notices.Last().Level);
+        await source.StopAsync();
     }
 }

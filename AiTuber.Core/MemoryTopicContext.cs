@@ -2,27 +2,28 @@ namespace Medoz.AiTuber.Core;
 
 /// <summary>Scoped history for duplicate avoidance plus bounded, reviewed topic recall.
 /// A missing topic uses the newest approved stream note in this audience only.</summary>
-public sealed record MemoryTopicContext(MemoryData History, string ReferencePrompt);
+public sealed record MemoryTopicContext(MemoryData History, string ReferencePrompt, bool HistoryAvailable = true, bool RecallAvailable = true);
 
 public partial class SharedMemory
 {
-    public MemoryTopicContext ForTopic(MemoryAudience audience, string? topic = null)
+    public MemoryTopicContext ForTopic(MemoryAudience audience, string? topic = null, bool readOnly = true)
     {
         if (audience is not (MemoryAudience.Tweet or MemoryAudience.Blog or MemoryAudience.Reflect))
             throw new ArgumentException("This context is only for publishing and reflection.", nameof(audience));
+        MemoryData history;
         try
         {
-            var history = Load(audience);
-            topic ??= history.StreamNotes.LastOrDefault()?.Summary;
-            // Stream context comes exclusively from ranked recall. Published history remains for deduplication.
-            history.StreamNotes.Clear();
-            string prompt = string.IsNullOrWhiteSpace(topic) ? "" : Store.RecallPrompt(new(topic, audience));
-            return new(history, prompt);
+            if (!readOnly && !File.Exists(Store.DatabasePath)) Store.Initialize();
+            history = Load(audience);
         }
-        catch (Exception)
+        catch (Exception) { return new(new(), "", false, false); }
+        topic ??= history.StreamNotes.LastOrDefault()?.Summary;
+        history.StreamNotes.Clear();
+        if (string.IsNullOrWhiteSpace(topic)) return new(history, "");
+        try
         {
-            // Unavailable/corrupt/wrong-persona stores never fall back to raw JSON or unscoped history.
-            return new(new MemoryData(), "");
+            return new(history, Store.RecallPrompt(new(topic, audience), readOnly, throwOnError: true));
         }
+        catch (Exception) { return new(history, "", RecallAvailable: false); }
     }
 }

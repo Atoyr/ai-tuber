@@ -485,6 +485,7 @@ $RECYCLE.BIN/
 
 # Studio の UI 設定 (実行時に変化するファイル)
 data/studio.json
+data/live2d.json
 
 # 実行時の状態ファイル (公開ログ・プロセス間ロック・保存時のバックアップ/退避/一時ファイル)
 data/**/publish-log.jsonl
@@ -505,3 +506,10 @@ data/**/*.sqlite3.snapshots/
 # 第5段階: 配信の評価用記録 (発話本文を含む) と評価記録。ローカルに保持し、誤ってコミットしない
 data/**/sessions/
 data/**/evaluations/
+# Generated persona data, legacy memory and retired encryption files
+data/**/persona-proposals/
+data/**/memory.json
+data/**/memory.json.initialized
+data/**/*.sqlite3.retired*
+data/**/*.sqlite3.*.retired*
+data/**/*.memory-key.json*

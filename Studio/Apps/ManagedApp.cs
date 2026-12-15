@@ -77,7 +77,11 @@ public sealed class ManagedApp
                     _version = null;
                     if (_ownedPid.HasValue)
                     {
-                        // Studio が起動したはずのプロセスが応答しない → 死んだとみなす
+                        if (_runner.IsAlive(_ownedPid.Value))
+                        {
+                            _state = AppState.Faulted;
+                            return new AppStatus(_state, _version);
+                        }
                         _ownedPid = null;
                         _state = HasExePath ? AppState.Stopped : AppState.NotConfigured;
                     }
@@ -124,10 +128,24 @@ public sealed class ManagedApp
     /// <summary>アプリを起動する。すでに起動済み (自分/外部) なら何もしない。</summary>
     public async Task<AppStatus> StartAsync(CancellationToken ct)
     {
+        await _startGate.WaitAsync(ct);
+        try { return await StartOnceAsync(ct); }
+        finally
+        {
+            lock (_lock) { if (_state == AppState.Starting) _state = AppState.Faulted; }
+            _startGate.Release();
+        }
+    }
+
+    private readonly SemaphoreSlim _startGate = new(1, 1);
+
+    private async Task<AppStatus> StartOnceAsync(CancellationToken ct)
+    {
         await RefreshAsync(ct);
+        ct.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            if (_state is AppState.Running or AppState.RunningExternal)
+            if (_ownedPid.HasValue || _state is AppState.Running or AppState.RunningExternal)
             {
                 // すでに起動している (外部含む) → 起動しない
                 return new AppStatus(_state, _version);

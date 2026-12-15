@@ -165,14 +165,11 @@ public class PersonaPackage
 - `SpeakerId` / `EmotionStyleIds` の解決を上記優先順位に変更
   (env 未設定なら persona.json、それも無ければ従来デフォルト)
 
-### メモリの分離(data/&lt;slug&gt;/memory.json)
+### 記憶と表示の分離
 
-配信メモ・ツイート履歴は**そのペルソナの記憶**なので、ペルソナごとに分ける:
+データルート配下に slug 単位で SQLite、公開ログ、記録を配置する。旧 `memory.json` の保全と初期化は [移行手順](memory-operations.md) に従う。人格リポジトリに含めない。
 
-- `data/memory.json` → `data/<slug>/memory.json` に変更(slug は persona.json から)
-- 実行時に変化するファイルなのでペルソナリポジトリには置かない(リポジトリを汚さない)。
-  エンジン側の `data/` に slug でネームスペースを切る
-- 移行: 既存 `data/memory.json` は `data/potofu/memory.json` へ手で移動
+`persona.json` の任意の `avatar` と感情語彙は [設計書](../design.md) を参照。旧 `character.md` の同梱例は [こちら](examples/character.md)。外部人格は `soul.md` がない場合のみ互換読込みする。
 
 ## このリポジトリに残るもの
 
@@ -181,7 +178,7 @@ public class PersonaPackage
   ユニットテストは従来どおり一時ディレクトリに最小ペルソナを作って行う(サンプルに依存しない)
 - `docs/persona-architecture.md`(本書)がフォーマットの正式契約
 
-## 移行手順
+## 旧構成からの分離記録（当時の手順）
 
 1. `PersonaPackage` 実装 + `personas/default/` 追加(この時点では `prompts/` も残す)
 2. 各アプリ(Live / TwitterBot / GameCommentary / BlogBot / Chat)を PERSONA_DIR 経由に切替

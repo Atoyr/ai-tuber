@@ -23,7 +23,7 @@ public sealed class UsageReportingTests
         await client.GenerateWithImageAsync("sys", new ImageContent("image/jpeg", "AA=="), "look");
 
         Assert.Equal(2, usages.Count);
-        Assert.Equal(new LlmUsage("claude", "claude-sonnet-4-6", LlmOperation.Chat, 18, 7, 5), usages[0]);
+        Assert.Equal(new LlmUsage("claude", "claude-sonnet-4-6", LlmOperation.Chat, 18, 7, 5, CacheCreationTokens: 3), usages[0]);
         Assert.Equal(LlmOperation.Vision, usages[1].Operation);
     }
 

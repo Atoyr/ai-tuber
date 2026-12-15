@@ -32,7 +32,13 @@ if (topicIndex >= 0)
     }
     topic = args[topicIndex + 1];
 }
-var config = AppConfig.LoadFromEnvironment();
+AppConfig config;
+try { config = AppConfig.LoadFromEnvironment(); }
+catch (ArgumentException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 1;
+}
 
 // --provider <claude|gemini|openai> で環境変数 LLM_PROVIDER を上書きできる
 int providerIndex = Array.IndexOf(args, "--provider");
@@ -52,12 +58,6 @@ if (!new[] { "claude", "gemini", "openai" }.Contains(config.LlmProvider.ToLower(
     return 1;
 }
 
-if (string.IsNullOrEmpty(config.LlmApiKey))
-{
-    Console.WriteLine($"環境変数 {config.LlmApiKeyEnvName} が未設定です (LLM_PROVIDER={config.LlmProvider})");
-    return 1;
-}
-
 // ペルソナパッケージ (人格・追加禁止ワード) をロードする。不足があればここで fail fast
 ActivityRuntime runtime;
 try
@@ -73,59 +73,73 @@ config = runtime.Config;
 var personaPackage = runtime.Package;
 Console.WriteLine($"ペルソナ: {personaPackage.Manifest.Name} ({config.PersonaDir})");
 
+var memory = runtime.CreateMemory();
+var publishLog = new PublishLog(PublishLog.PathFor(config, personaPackage.Manifest.Slug));
+const string publishKind = "blog";
+if (PublishCli.Handle(args, publishLog, publishKind, Console.Out, memory) is int publishCliExit)
+{
+    return publishCliExit;
+}
+
+if (string.IsNullOrEmpty(config.LlmApiKey))
+{
+    Console.WriteLine($"環境変数 {config.LlmApiKeyEnvName} が未設定です (LLM_PROVIDER={config.LlmProvider})");
+    return 1;
+}
+
 IChatClient chatClient = runtime.CreateChatClient();
 Console.WriteLine($"LLM: {config.LlmProvider} ({config.LlmModel})");
 
 var persona = runtime.CreatePersona(chatClient);
 var filter = runtime.CreateFilter();
-var memory = runtime.CreateMemory();
-await using var memoryMaintenance = new MemoryMaintenance(() => memory.Store);
 var generator = new BlogGenerator(persona, filter, memory, topic: topic);
-var publishLog = new PublishLog(PublishLog.PathFor(config, personaPackage.Manifest.Slug));
-const string publishKind = "blog";
-if (PublishCli.Handle(args, publishLog, publishKind, Console.Out) is int publishCliExit)
-{
-    return publishCliExit;
-}
+await using var memoryMaintenance = config.BlogDryRun ? null : new MemoryMaintenance(() => memory.Store);
 if (!config.BlogDryRun && publishLog.Unresolved(publishKind).Count > 0)
 {
-    Console.WriteLine("成否不明の公開操作があるため中止しました (自動再送しません)。--publish-status で確認し、--resolve-publish で確定してください。");
-    return 1;
+    var blocked = PublishCoordinator.Blocked();
+    Console.WriteLine(blocked.Message);
+    return blocked.ExitCode;
 }
 
-IBlogPublisher publisher;
-if (config.BlogDryRun)
-{
-    publisher = new DryRunBlogPublisher();
-    Console.WriteLine("DRY RUN: 実 push しません (BLOG_DRY_RUN=0 で本番化)");
-}
-else
-{
-    publisher = new GitBlogPublisher(config.BlogRepoPath);
-}
-
-using var cts = new CancellationTokenSource();
+using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
 Console.CancelKeyPress += (_, e) =>
 {
     e.Cancel = true;
     cts.Cancel();
 };
 
-BlogPost? post = await generator.GenerateAsync(DateTimeOffset.Now, cts.Token);
+GitBlogPublisher? publisher = null;
+if (!config.BlogDryRun)
+{
+    try
+    {
+        publisher = new GitBlogPublisher(config.BlogRepoPath);
+        await publisher.PreflightAsync(cts.Token);
+    }
+    catch (Exception)
+    {
+        Console.Error.WriteLine("ブログの作業ツリー、送信先、ブランチを確認してください。生成前に中止しました。");
+        return 1;
+    }
+}
+BlogPost? post;
+try { post = await generator.GenerateAsync(DateTimeOffset.Now, cts.Token, preview: config.BlogDryRun); }
+catch (OperationCanceledException) { Console.Error.WriteLine("生成を中止しました。"); return 1; }
 if (post is null)
 {
     Console.WriteLine("生成に3回失敗したため今回はスキップ");
     return 1;
 }
 
-var coordinator = new PublishCoordinator(publishLog, publishKind);
-PublishOutcome outcome = await coordinator.PublishAsync(
-    BlogMessages.BuildMarkdown(post), config.BlogDryRun, ct => publisher.PublishAsync(post, ct), cts.Token);
-Console.WriteLine($"[{outcome.Status}] {outcome.Message}{(outcome.OperationId is null ? "" : $" (操作ID: {outcome.OperationId})")}");
-if (outcome.Status is PublishStatus.Succeeded or PublishStatus.DryRun)
+if (config.BlogDryRun)
 {
-    // 確定成功 (と従来どおり dry-run) のときだけ直近記事に記録する
-    memory.AddPost(post.Title);
+    await new DryRunBlogPublisher().PublishAsync(post, cts.Token);
     return 0;
 }
-return 1;
+
+var coordinator = new PublishCoordinator(publishLog, publishKind);
+PublishOutcome outcome = await coordinator.PublishWithIdAsync(
+    BlogMessages.BuildMarkdown(post), false, ct => publisher!.PublishWithIdAsync(post, ct), cts.Token,
+    memory, post.Title, post.Date);
+Console.WriteLine($"[{outcome.Status}] {outcome.Message} {outcome.OperationId}");
+return outcome.ExitCode;

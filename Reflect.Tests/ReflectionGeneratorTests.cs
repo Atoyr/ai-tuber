@@ -16,7 +16,7 @@ public class ReflectionGeneratorTests : IDisposable
         Directory.CreateDirectory(_promptDir);
         File.WriteAllText(Path.Combine(_promptDir, "persona.json"),
             """{ "schemaVersion": 1, "name": "サンプル", "slug": "sample", "voice": { "speakerId": 3, "emotionStyles": {} } }""");
-        File.WriteAllText(Path.Combine(_promptDir, "character.md"), "あなたはサンプルです。");
+        File.WriteAllText(Path.Combine(_promptDir, "character.md"), "## 性格の核\nあなたはサンプルです。");
         File.WriteAllText(Path.Combine(_promptDir, "reflect_system.md"), "振り返りモードの指示。");
         _memoryPath = Path.Combine(_promptDir, "memory.json");
     }
@@ -59,7 +59,9 @@ public class ReflectionGeneratorTests : IDisposable
         Assert.NotNull(result);
         string context = client.LastMessages![0].Content;
         Assert.Contains("soul.md", context);
-        Assert.Contains(legacyOnly ? legacy : "canonical personality", context);
+        Assert.DoesNotContain(legacyOnly ? legacy : "canonical personality", context);
+        Assert.Contains(legacyOnly ? legacy : "canonical personality", client.LastSystem!);
+        if (!legacyOnly) Assert.Empty(result!.Proposals);
         if (!legacyOnly) { Assert.DoesNotContain(legacy, context); }
         string markdown = ReflectionMessages.RenderMarkdown(result!, package.Manifest.Name, Now);
         Assert.Contains("手で soul.md に反映", markdown);

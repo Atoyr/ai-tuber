@@ -25,6 +25,9 @@ public class TwitchCommentSourceTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("#")]
+    [InlineData("hello\r\nJOIN #other")]
+    [InlineData("https://nottwitch.tv/user")]
+    [InlineData("#two words")]
     public void NormalizeChannel_Throws_WhenEmpty(string input)
     {
         Assert.Throws<ArgumentException>(() => TwitchCommentSource.NormalizeChannel(input));
@@ -77,6 +80,37 @@ public class TwitchCommentSourceTests
         source.Dispose();
     }
 
+    [Fact]
+    public async Task SilentStreamTriggersReconnectAndStopAwaitsWorker()
+    {
+        var gap = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new TwitchCommentSource("chan", _ => new DuplexStream(new SilentStream()), TimeSpan.FromMilliseconds(30));
+        source.Notice += notice => { if (notice.PossibleGap) gap.TrySetResult(); };
+        source.Start(default);
+        try { await gap.Task.WaitAsync(TimeSpan.FromSeconds(3)); }
+        finally { await source.StopAsync(); }
+        await source.StopAsync();
+        Assert.Throws<ObjectDisposedException>(() => source.Start(default));
+    }
+
+    private sealed class SilentStream : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return 0;
+        }
+    }
+
+    [Fact]
+    public void MalformedFramesCannotInterruptTheWorker()
+    {
+        Assert.False(TwitchCommentSource.TryParseComment(":user PRIVMSG :hello", out _));
+        Assert.False(TwitchCommentSource.TryParseComment(":user PRIVMSG #chan :hello\nPING", out _));
+        Assert.True(TwitchCommentSource.TryParseComment("@tmi-sent-ts=9223372036854775807 :user PRIVMSG #chan :hello", out var comment));
+        Assert.Null(comment.SentAt);
+    }
+
     private static async Task WaitUntil(Func<bool> condition, TimeSpan timeout)
     {
         using var cts = new CancellationTokenSource(timeout);
@@ -93,6 +127,7 @@ public class TwitchCommentSourceTests
         public override long Position { get => 0; set => throw new NotSupportedException(); }
         public override void Flush() { }
         public override int Read(byte[] buffer, int offset, int count) => read.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => read.ReadAsync(buffer, ct);
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) { }
@@ -160,6 +195,16 @@ public class TwitchCommentSourceTests
     public void BuildPong_ReflectsPayload()
     {
         Assert.Equal("PONG :tmi.twitch.tv", TwitchCommentSource.BuildPong("PING :tmi.twitch.tv"));
+    }
+
+    [Fact]
+    public void EscapedTagsAreDecodedOnceAndValidatedBeforeQueueing()
+    {
+        const string tail = " :user!user@irc PRIVMSG #chan :hi";
+        Assert.True(TwitchCommentSource.TryParseComment(@"@display-name=Alice\sB\:\\s" + tail, out var c));
+        Assert.Equal(@"Alice B;\s", c.Author);
+        Assert.False(TwitchCommentSource.TryParseComment(@"@display-name=Alice\nB" + tail, out _));
+        Assert.False(TwitchCommentSource.TryParseComment("@user-id=" + new string('1', 1025) + tail, out _));
     }
 
     // ---- タグパース ----

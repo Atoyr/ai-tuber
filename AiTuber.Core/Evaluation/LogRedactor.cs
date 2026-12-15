@@ -19,15 +19,15 @@ public sealed class LogRedactor
 
     private static readonly Regex TokenPattern = new(
         @"(sk-[A-Za-z0-9_\-]{10,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}" +
-        @"|(?i:bearer)\s+[A-Za-z0-9._~+/\-]+=*|(?i:oauth):[A-Za-z0-9]+|[A-Za-z0-9+/_\-]{40,})",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"|(?i:bearer)\s+(?!(?i:of)\s)[A-Za-z0-9._~+/\-]+=*|(?i:oauth):[A-Za-z0-9]+|[A-Za-z0-9+/_\-]{40,})",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     private static readonly Regex EmailPattern = new(
-        @"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     private static readonly Regex PhonePattern = new(
         @"(?<![\d０-９])(0\d{1,4}[-‐ー−]\d{1,4}[-‐ー−]\d{3,4}|0[5789]0\d{8})(?![\d０-９])",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     private static readonly string[] SecretNameHints = ["KEY", "TOKEN", "SECRET", "PASSWORD"];
 
@@ -78,9 +78,13 @@ public sealed class LogRedactor
         {
             result = result.Replace(secret, "[secret]", StringComparison.Ordinal);
         }
-        result = TokenPattern.Replace(result, "[secret]");
-        result = EmailPattern.Replace(result, "[email]");
-        result = PhonePattern.Replace(result, "[phone]");
+        try
+        {
+            result = TokenPattern.Replace(result, "[secret]");
+            result = EmailPattern.Replace(result, "[email]");
+            result = PhonePattern.Replace(result, "[phone]");
+        }
+        catch (RegexMatchTimeoutException) { return "[redacted]"; }
         // 改行・制御文字は 1 行の JSONL / 表示を崩さないよう空白にする
         result = new string(result.Select(c => char.IsControl(c) ? ' ' : c).ToArray());
         if (result.Length > _maxLength)

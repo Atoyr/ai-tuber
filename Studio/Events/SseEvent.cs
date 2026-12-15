@@ -8,6 +8,8 @@ namespace Medoz.Studio.Events;
 /// <summary>SSE で配信する1イベント (event 名 + JSON data)。</summary>
 public sealed record SseEvent(string Name, string Data)
 {
+    internal (string Id, int Segment)? Speech { get; init; }
+
     /// <summary>SSE ワイヤ形式 (<c>event: ...\ndata: ...\n\n</c>) にする。data 内の改行も規約どおり分割する。</summary>
     public string ToWireFormat()
     {
@@ -66,14 +68,14 @@ public static class SseEventMapper
             segment = subtitle.Segment,
             text = subtitle.Text,
             emotion = subtitle.Emotion,
-        }, JsonOptions)),
+        }, JsonOptions)) { Speech = (subtitle.UtteranceId, subtitle.Segment) },
         SubtitleEnded ended => new SseEvent("subtitle-end", JsonSerializer.Serialize(new
         {
             at = ended.At,
             utteranceId = ended.UtteranceId,
             segment = ended.Segment,
             outcome = ended.Outcome,
-        }, JsonOptions)),
+        }, JsonOptions)) { Speech = (ended.UtteranceId, ended.Segment) },
         TopicSelected topic => new SseEvent("topic", JsonSerializer.Serialize(new
         {
             at = topic.At,

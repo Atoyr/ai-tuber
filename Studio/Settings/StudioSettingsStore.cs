@@ -55,8 +55,10 @@ public sealed class StudioSettingsStore
         ArgumentNullException.ThrowIfNull(mutate);
         lock (_lock)
         {
-            mutate(_data);
-            Save();
+            var next = _data.Clone();
+            mutate(next);
+            Save(next);
+            _data = next;
             return _data.Clone();
         }
     }
@@ -81,13 +83,13 @@ public sealed class StudioSettingsStore
         }
     }
 
-    private void Save()
+    private void Save(StudioSettingsData next)
     {
         if (_corruptPending && File.Exists(_path))
         {
             CorruptBackupPath = SafeFile.BackupCorrupt(_path);
             _corruptPending = false;
         }
-        SafeFile.WriteAllTextAtomic(_path, JsonSerializer.Serialize(_data, JsonOptions));
+        SafeFile.WriteAllTextAtomic(_path, JsonSerializer.Serialize(next, JsonOptions));
     }
 }

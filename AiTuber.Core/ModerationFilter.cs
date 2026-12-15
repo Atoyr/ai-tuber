@@ -45,13 +45,18 @@ public class ModerationFilter
 
     // メールアドレス・日本の電話番号らしき文字列 (正規化後のテキストに適用する)
     private static readonly Regex EmailPattern = new(
-        @"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly Regex PhonePattern = new(
         @"(?<!\d)(0\d{1,4}[-‐ー−]\d{1,4}[-‐ー−]\d{3,4}|0[5789]0\d{8})(?!\d)",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex CredentialPattern = new(
-        @"(sk-[a-z0-9_\-]{10,}|aiza[a-z0-9_\-]{20,}|gh[pousr]_[a-z0-9]{20,}|xox[abprs]-[a-z0-9\-]{10,}|bearer[a-z0-9._~+/\-]{8,}|oauth:[a-z0-9]{8,}|(?:api[_-]?key|password|パスワード)[:：=]\S+)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex CredentialPattern = new(
+        @"(sk-[a-z0-9_\-]{10,}|aiza[a-z0-9_\-]{20,}|gh[pousr]_[a-z0-9]{20,}|xox[abprs]-[a-z0-9\-]{10,}|oauth:[a-z0-9]{8,}|(?:api[_-]?key|password|パスワード)[:：=]\S+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+
+    private static readonly Regex BearerPattern = new(
+        @"\bbearer\s*[a-z0-9._~+/\-]{8,}", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex PricePattern = new(
+        @"(?<=\d個)@[0-9,]+円", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     public ModerationFilter(IEnumerable<string> bannedWords)
     {
@@ -83,6 +88,9 @@ public class ModerationFilter
         {
             return null;
         }
+        // A unit price is not a viewer mention. Preserve other rules for the entire string.
+        if (text.Contains('＠') || text.Contains('@'))
+            text = PricePattern.Replace(text.Normalize(NormalizationForm.FormKC), m => m.Value[1..]);
         // まず原文の部分一致 (従来挙動)、次に正規化後の部分一致
         string? direct = _bannedWords.FirstOrDefault(w => text.Contains(w, StringComparison.Ordinal));
         if (direct is not null)
@@ -90,10 +98,13 @@ public class ModerationFilter
             return direct;
         }
         string normalized = Normalize(text);
+        string compact = new(normalized.Where(c => !char.IsPunctuation(c) && !char.IsSymbol(c)).ToArray());
         for (int i = 0; i < _normalizedBannedWords.Count; i++)
         {
             if (_normalizedBannedWords[i].Length > 0 &&
-                normalized.Contains(_normalizedBannedWords[i], StringComparison.Ordinal))
+                (normalized.Contains(_normalizedBannedWords[i], StringComparison.Ordinal) ||
+                 compact.Contains(_normalizedBannedWords[i], StringComparison.Ordinal) ||
+                 (_normalizedBannedWords[i] == "死ね" && compact is "しね" or "シネ")))
             {
                 return _bannedWords[i];
             }
@@ -122,7 +133,10 @@ public class ModerationFilter
                 return ModerationResult.Block($"禁止ワード: {word}");
             }
             string normalized = Normalize(text);
-            if (CredentialPattern.IsMatch(normalized)) return ModerationResult.Block("認証情報らしき文字列");
+            string spaced = string.Concat(text.Normalize(NormalizationForm.FormKC).ToLowerInvariant()
+                .Where(c => CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.Format));
+            if (normalized.Contains("https://") || normalized.Contains("http://")) return ModerationResult.Block("URL");
+            if (CredentialPattern.IsMatch(normalized) || BearerPattern.IsMatch(spaced)) return ModerationResult.Block("認証情報らしき文字列");
             if (EmailPattern.IsMatch(normalized))
             {
                 return ModerationResult.Block("個人情報らしき文字列 (メールアドレス)");

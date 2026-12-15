@@ -13,6 +13,7 @@ namespace Medoz.X;
 /// </summary>
 public class PostTweetResponse
 {
+    public string? Id { get; init; }
     /// <summary>
     /// Indicates whether the request was successful
     /// </summary>

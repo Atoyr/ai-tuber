@@ -111,6 +111,11 @@ if (result is null)
 }
 
 string markdown = ReflectionMessages.RenderMarkdown(result, personaPackage.Manifest.Name, now);
+string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+    System.Text.Encoding.UTF8.GetBytes(personaPackage.SoulPrompt)));
+markdown += $"\n\n対象 {personaPackage.Manifest.Slug} / {personaPackage.SoulFileName} / SHA-256 (読込本文 UTF-8) {hash}\n" +
+    (interviewMode ? "根拠の確認先は開発者との対話。" : "根拠の確認先は承認済み配信メモ。創作投稿だけを事実の根拠にしない。") +
+    "原本が変わっている場合は採用前に差分を再確認してください。\n";
 string location = writer.Write(markdown, now);
 Console.WriteLine($"提案 {result.Proposals.Count} 件 / 気づき {result.Observations.Count} 件 → {location}");
 return 0;
@@ -129,10 +134,9 @@ static async Task<ReflectionResult?> RunInterviewAsync(
 
     var session = new InterviewSession(persona, filter);
     var context = memory.ForTopic(MemoryAudience.Reflect, topic);
-    if (context.ReferencePrompt.Length > 0)
-        context.History.StreamNotes.Add(new StreamNote("unknown", context.ReferencePrompt));
-
-    string question = await session.StartAsync(characterPrompt, context.History, now, ct);
+    if (!context.HistoryAvailable || !context.RecallAvailable)
+        Console.Error.WriteLine("記憶を取得できないため、参照可能な情報だけで壁打ちを開始します。");
+    string question = await session.StartAsync(characterPrompt, context.History, now, ct, context.ReferencePrompt);
     Console.WriteLine($"[壁打ち] {question}");
 
     while (true)

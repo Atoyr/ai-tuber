@@ -88,7 +88,7 @@ public sealed class MemoryContinuationTests : IDisposable
     {
         File.WriteAllText(Source, "{\"recent_tweets\":[\"original\"]}");
         var s = new SqliteMemoryStore(Source, "test");
-        s.LoadLegacy();
+        s.Initialize();
         string copy = Assert.Single(Directory.GetFiles(_dir, "*.bak"));
         File.WriteAllText(copy, "user modified copy");
         Raw(s, "UPDATE metadata SET value='2000-01-01T00:00:00+00:00' WHERE key='backup_created'; UPDATE memories SET expires=1;");

@@ -63,6 +63,7 @@ public sealed partial class SqliteMemoryStore
     /// </summary>
     public MemoryRecord ApplySemanticReview(string id, int revision, SemanticVerdict? verdict, SemanticReviewInput? expected = null)
     {
+        using var writeLease = AcquireWriter();
         using var c = Open();
         using var tx = c.BeginTransaction(deferred: false);
         var record = Get(c, tx, id);

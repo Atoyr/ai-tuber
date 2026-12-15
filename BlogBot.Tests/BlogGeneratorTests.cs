@@ -172,4 +172,13 @@ public class BlogGeneratorTests : IDisposable
         Assert.Null(post);
         Assert.Equal(3, client.CallCount);
     }
+
+    [Fact]
+    public async Task RejectsTagsEvenWhenTitleAndBodyPass()
+    {
+        var client = new FakeChatClient(Json("title").Replace("タグ", "a@example.com"));
+        var generator = CreateGenerator(client, out var memory);
+        Assert.Null(await generator.GenerateAsync(Now, preview: true));
+        Assert.False(File.Exists(memory.Store.DatabasePath));
+    }
 }

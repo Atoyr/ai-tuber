@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ぽとふ まばたき・口パクの試作</title>
+<link rel="stylesheet" href="/potofu.css">
+<script src="/avatar-obs.js"></script>
+</head>
+<body>
+<main>
+  <h1>ぽとふのまばたき・口パク（試作）</h1>
+  <p>まばたきは自動です。Studioで開くとVOICEVOXの音声に合わせて口が動きます。</p>
+  <div class="controls">
+    <button id="studio" type="button">Studioの音声と連携</button>
+    <button id="demo" type="button">口パクのデモ</button>
+    <button id="mic" type="button">マイクで口パク</button>
+    <button id="stop" type="button" disabled>口パク停止</button>
+  </div>
+  <p id="status" role="status">待機中</p>
+  <p class="note">Studioとの連携は音量のみを受け取り、音声や会話を送信しません。マイクは任意です。ファイルとして開いた場合はStudio連携を使用できません。</p>
+  <div class="portrait" aria-label="ぽとふのアニメーション">
+    <img src="/avatar/png/base.png" alt="アバターの立ち絵">
+    <img id="eyes" src="/avatar/png/eyes-closed-draft.png" alt="">
+    <img id="mouth" src="/avatar/png/mouth-open-reference.png" alt="">
+  </div>
+</main>
+<script src="/potofu.js"></script>
+</body>
+</html>

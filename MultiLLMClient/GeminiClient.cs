@@ -12,12 +12,20 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
     private readonly string _apiKey;
 
     private string _model { get;set;}
+    private static readonly HttpClient DefaultHttp = new();
     private readonly HttpClient _httpClient;
-    private string _apiEndpoint => $"https://generativelanguage.googleapis.com/v1beta/models/{_model}:generateContent?key={_apiKey}";
-    private string _streamEndpoint => $"https://generativelanguage.googleapis.com/v1beta/models/{_model}:streamGenerateContent?alt=sse&key={_apiKey}";
+    private string _apiEndpoint => $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(_model)}:generateContent";
+    private string _streamEndpoint => $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(_model)}:streamGenerateContent?alt=sse";
+
+    private HttpRequestMessage Request(HttpMethod method, string url, HttpContent? content = null)
+    {
+        var request = new HttpRequestMessage(method, url) { Content = content };
+        request.Headers.Add("x-goog-api-key", _apiKey);
+        return request;
+    }
 
     public GeminiClient(string apiKey, string model = "gemini-2.5-flash")
-        : this(apiKey, model, new HttpClient())
+        : this(apiKey, model, DefaultHttp)
     {
     }
 
@@ -79,7 +87,8 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
         try
         {
             // Send request to Gemini API
-            var response = await _httpClient.PostAsync(_apiEndpoint, content);
+            using var request = Request(HttpMethod.Post, _apiEndpoint, content);
+            using var response = await _httpClient.SendAsync(request);
             response.EnsureSuccessStatusCode();
 
             // Parse response
@@ -89,11 +98,7 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
             ReportUsage(doc.RootElement, LlmOperation.Text, completed: true);
 
             // Extract generated text from response
-            var candidatesElement = doc.RootElement.GetProperty("candidates")[0];
-            var contentElement = candidatesElement.GetProperty("content");
-            var partsElement = contentElement.GetProperty("parts")[0];
-            var generatedText = partsElement.GetProperty("text").GetString();
-
+            var generatedText = ExtractText(doc.RootElement);
             if (string.IsNullOrEmpty(generatedText))
             {
                 throw new Exception("Failed to generate text");
@@ -122,7 +127,7 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
 
         var contents = messages.Select(m => (object)new
         {
-            role = ToGeminiRole(m.Role),
+            role = ToGeminiRole(m.ValidatedRole),
             parts = new object[] { new { text = m.Content } }
         }).ToArray();
 
@@ -131,7 +136,8 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
 
         try
         {
-            var response = await _httpClient.PostAsync(_apiEndpoint, content, ct);
+            using var request = Request(HttpMethod.Post, _apiEndpoint, content);
+            using var response = await _httpClient.SendAsync(request, ct);
             response.EnsureSuccessStatusCode();
 
             var responseJson = await response.Content.ReadAsStringAsync(ct);
@@ -175,7 +181,8 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
 
         try
         {
-            var response = await _httpClient.PostAsync(_apiEndpoint, content, ct);
+            using var request = Request(HttpMethod.Post, _apiEndpoint, content);
+            using var response = await _httpClient.SendAsync(request, ct);
             response.EnsureSuccessStatusCode();
 
             var responseJson = await response.Content.ReadAsStringAsync(ct);
@@ -204,17 +211,13 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
 
         var contents = messages.Select(m => (object)new
         {
-            role = ToGeminiRole(m.Role),
+            role = ToGeminiRole(m.ValidatedRole),
             parts = new object[] { new { text = m.Content } }
         }).ToArray();
 
         string json = BuildRequestJson(system, contents, maxTokens);
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, _streamEndpoint)
-        {
-            Content = new StringContent(json, Encoding.UTF8, "application/json")
-        };
-
+        using var request = Request(HttpMethod.Post, _streamEndpoint, new StringContent(json, Encoding.UTF8, "application/json"));
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
@@ -357,7 +360,8 @@ public class GeminiClient : ILLMClient, IChatClient, ILlmUsageReporter
         try
         {
             // Gemini APIにリクエスト送信
-            var response = await _httpClient.GetAsync(_apiEndpoint);
+            using var request = Request(HttpMethod.Get, "https://generativelanguage.googleapis.com/v1beta/models");
+            using var response = await _httpClient.SendAsync(request);
             response.EnsureSuccessStatusCode();
 
             // レスポンスの解析

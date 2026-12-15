@@ -1,6 +1,8 @@
 # TwitterBot の Linux (ラズパイ / 軽量VM) 常時運用設計
 
-第4段階の変更 (2026-12-08): 現行の記憶の正本はローカル `memory.sqlite3` で、`memory.json` は一度だけ取り込む原本。この文書の JSON 共有/同期案は現行 SQLite にそのまま適用できない。稼働中の DB の単純コピーや別マシンからの同時書き込みはしない。第4段階はこの Windows マシン内で検証し、Linux ネイティブ SQLite 配布・遠隔同期・本番運用は未検証。[記憶の運用手順](memory-operations.md) を優先する。
+配布先では発行ディレクトリ内で `./TwitterBot --check-sqlite` を実行し、バージョンと終了コード 0 を確認する。設定を読み込む前にメモリ内 SQLite の接続だけを検査する。ネイティブ共有ライブラリを含む一式をコピーする。
+
+Windows でローカル検証した構成を Linux に配布するための手順案。Linux ARM64 でのネイティブ SQLite 読み込みと実投稿は未検証。[記憶の運用手順](memory-operations.md) を併せて確認する。
 
 ## 目的
 
@@ -9,34 +11,14 @@ Raspberry Pi または軽量 Linux VM 上で動かし、ランダムな時間 (1
 
 ## 前提の確認 (現状コードの Linux 互換性)
 
-- `TwitterBot` の依存は `AiTuber.Core` / `MultiLLMClient` / `Medoz.X` のみで、
-  すべて HttpClient + System.Text.Json ベース。**Windows 依存 (NAudio / Win32) は無く、そのまま Linux で動く**
-- 必要なランタイムファイル: 実行バイナリ + ペルソナディレクトリ (`soul.md` + `tweet_system.md` + `persona.json`。`PERSONA_DIR` で指す) + `data/` (memory.json)
+- 発行ディレクトリ一式、`persona.json`・`soul.md`・`tweet_system.md` を含む人格パッケージ、書込み可能な専用データディレクトリを用意する。
+- Windows の DPAPI 鍵は持ち込まない。対象 CPU で SQLite 接続と復旧を確認してから運用する。
 - `TweetScheduler.InActiveHours` は `DateTime.Now` を使うため、**ホストのタイムゾーンが Asia/Tokyo であることが必須**
   (UTC のままの VM だと 9〜24時判定がずれる)
 
-## 全体像
+## 起動方式
 
-```
-[Windows 配信PC]                     [ラズパイ / Linux VM (常時稼働)]
- Live / GameCommentary                systemd timer (ランダム間隔)
-   │ 配信メモを書く                        │ 起動ごとに1回投稿
-   ▼                                      ▼
- data/memory.json  ──(同期: 後述)──▶  TwitterBot --scheduled
-                                          │
-                                          ▼
-                                     X API v2 (Medoz.X)
-```
-
-## 実行方式: systemd timer + 1回実行モード (推奨)
-
-現在の常駐ループ (`Task.Delay` でランダム待機) をそのまま `systemd service` (Restart=always) で
-動かすこともできるが、ラズパイ運用では以下の理由で **timer + 1回実行** を推奨する:
-
-- 電源断・再起動・OOM でプロセスが死んでも、次の timer 発火で自然に復帰する (待機状態を持たない)
-- 常駐 (Restart=always) だと再起動のたびにループ先頭から始まり即投稿されるため、
-  クラッシュループ時に連続投稿するリスクがある
-- 待機中のメモリをゼロにできる (ラズパイに優しい)
+systemd timer から `TwitterBot --scheduled` を起動する。時間帯外は投稿をスキップする。`--once` は時間帯にかかわらず一度だけ生成・投稿する。常駐モードとの併用を避ける。
 
 ### ランダム間隔の実現
 
@@ -51,20 +33,11 @@ RandomizedDelaySec=180min  # さらに 0〜180分 の一様ランダムを加算
 (timer は時間帯を気にせず発火し、時間外ならアプリが「投稿時間外のためスキップ」してすぐ終了する。
 常駐版ループの挙動と同じ)。
 
-### 必要なコード変更 (最小)
-
-`--once` は動作確認用で時間帯チェックをしないため、timer 用に **`--scheduled` オプションを追加**する:
-
-- `--scheduled`: 時間帯 (9〜24時) を判定してから 1 回だけ生成・投稿して終了。時間外なら何もせず正常終了
-- 既存の `--once` (無条件で1回投稿) と常駐モードは変更しない
-
-変更は `TwitterBot/Program.cs` に数行のみ。`TweetScheduler` はそのまま使える。
-
 ## デプロイ
 
 ### 発行 (Windows 側で実行)
 
-.NET ランタイムをラズパイに入れずに済む self-contained 単一ファイルで発行する:
+.NET ランタイムをラズパイに入れずに済む self-contained で発行する。`PublishSingleFile` 指定時も SQLite のネイティブライブラリが別ファイルになるため、出力をまとめて配布する。
 
 ```powershell
 # Raspberry Pi (64bit OS / Pi 3 以降) 向け
@@ -79,20 +52,17 @@ dotnet publish TwitterBot -c Release -r linux-arm64 --self-contained -p:PublishS
 
 ```
 /opt/ai-tuber/
-├── TwitterBot              # 発行した単一バイナリ (chmod +x)
+├── TwitterBot              # 実行ファイル (chmod +x)
+├── *.so                    # 発行されたネイティブ依存も同じ配置に保つ
 ├── persona/                # ペルソナディレクトリ (ai-tuber-potofu を clone/転送。PERSONA_DIR で指す)
 │   ├── persona.json
 │   ├── soul.md
 │   └── tweet_system.md
 └── data/
-    └── memory.json         # 無ければ初回に自動生成される
+    └── <slug>/             # ローカル専用の SQLite と公開ログ
 ```
 
-`AppConfig` の `DataDir` は相対パスなので、systemd の `WorkingDirectory` を
-`/opt/ai-tuber` にすることで解決する。ペルソナは env の `PERSONA_DIR=/opt/ai-tuber/persona` で指す。
-
-転送は `scp -r publish/twitterbot/* pi@raspi:/opt/ai-tuber/` + ペルソナリポジトリを別途 clone/転送。
-更新時も同じコマンドで上書きすればよい (timer 方式なら実行中プロセスがいない時間がほとんどなので停止不要)。
+配布前に timer を停止し、実行中のサービスが終了したことを確認する。`publish/twitterbot/` の内容をまとめて配置し、更新時も `data/` と人格は保全する。サービスユーザーにデータディレクトリへの書込権限を与える。
 
 ### 環境変数 (シークレット)
 
@@ -101,12 +71,11 @@ dotnet publish TwitterBot -c Release -r linux-arm64 --self-contained -p:PublishS
 ```ini
 TZ=Asia/Tokyo
 PERSONA_DIR=/opt/ai-tuber/persona
+AITUBER_DATA_DIR=/opt/ai-tuber/data
 LLM_PROVIDER=claude
 ANTHROPIC_API_KEY=sk-ant-...
-X_API_KEY=...
-X_API_SECRET=...
-X_ACCESS_TOKEN=...
-X_ACCESS_SECRET=...
+# 本番のみ。投稿権限付き OAuth 2.0 ユーザートークンを期限前に手動更新する
+# X_ACCESS_TOKEN=...
 # 動作確認が終わるまで dry-run (原則どおりデフォルトは dry-run)
 TWEET_DRY_RUN=1
 ```
@@ -154,43 +123,23 @@ WantedBy=timers.target
 ```bash
 sudo useradd -r -s /usr/sbin/nologin aituber
 sudo systemctl daemon-reload
-sudo systemctl enable --now twitterbot.timer
+sudo systemctl start twitterbot.service   # まずプレビューで確認する
+# 確認後に sudo systemctl enable --now twitterbot.timer
 systemctl list-timers twitterbot.timer   # 次回発火時刻の確認
 journalctl -u twitterbot.service -f      # ログ
 ```
 
-## memory.json の同期 (配信PC ⇔ ラズパイ)
+## データの隔離と公開復旧
 
-`data/memory.json` は Live (Windows) が `stream_notes` を書き、TwitterBot が
-`recent_tweets` を読み書きする共有ファイル。ホストが分かれるため段階的に対応する:
-
-### 段階1: ラズパイ単独運用 (コード変更なし・まずこれで開始)
-
-ラズパイが自分の `memory.json` を持つ。`recent_tweets` による重複回避は完結して動く。
-`stream_notes` が空のため「配信お礼」系ツイートの材料が無いだけで、daily / question 等は問題なく生成される。
-配信メモを反映したいときは手動で memory.json をコピーしてもよい。
-
-### 段階2: Syncthing で data/ を双方向同期 (コード変更なし・推奨)
-
-Windows とラズパイに [Syncthing](https://syncthing.net/) を入れ、`data/` フォルダを共有する。
-
-- Windows が配信中しか起動していなくても、次回起動時に差分同期される (ラズパイ側は常時受け付け)
-- 書き込みタイミングが「配信終了時 (Windows)」と「投稿時 (ラズパイ)」でほぼ重ならないため、
-  同一ファイル競合は実運用上まれ。競合時は Syncthing が conflict ファイルを残すので手動解決
-
-### 段階3 (必要になったら): 書き込み単位の分離
-
-競合が実際に問題になった場合のみ、`memory.json` を書き手ごとに分割
-(`stream_notes.json` は Live が、`tweets.json` は TwitterBot が所有) して `SharedMemory` を
-複数ファイル対応にする。Python 版互換のスキーマを崩すため、必要になるまでやらない。
+- 同一の投稿先を複数ホストから運用すると、予約・重複検査が分散する。送信元は一台に固定する。稼働中の DB、公開ログ、ロックを別ホストと同期しない。`memory.json` は初回移行用で、編集や再コピーをしても履歴の同期には使えない。
+- 同じ環境設定・人格で `--publish-status` を確認する。Pending / Unknown は送信中でないことと公開先の結果を調べ、`--resolve-publish <操作ID> succeeded` または `failed` で確定する。成否が不明なら確定しない。成功済みの履歴反映だけが残る場合は `--sync-publish` で再開する。いずれも再送しない。
+- 一回実行の終了コードは正常・時間外スキップが 0、失敗が 1、成否不明が 2、未解決・履歴未反映等の保留が 3。異常時の即時再送を設定しない。
 
 ## 運用フロー
 
-1. `linux-arm64` で publish → scp 配置 → env ファイル作成 (`TWEET_DRY_RUN=1` のまま)
-2. `sudo -u aituber /opt/ai-tuber/TwitterBot --once` を手動実行し、dry-run 出力と memory.json 更新を確認
-3. timer を enable し、`journalctl` で数回分の発火 (時間外スキップ含む) を確認
-4. 問題なければ env の `TWEET_DRY_RUN=0` に変更して本番化
-5. 更新時は Windows で publish し直して scp 上書き
+1. `TWEET_DRY_RUN=1` で配置する。未設定・空もプレビューになる。`0` と `1` 以外の非空値は起動エラーになる。
+2. timer の有効化前に `sudo systemctl start twitterbot.service` で unit の環境変数と作業ディレクトリを使って試す。時間帯内のプレビューも確認する。生成は外部 LLM を利用し、費用が発生し得る。旧 JSON の取込み、投稿履歴の追加、公開ログの記録はしない。端末や journal に出るプレビュー本文の閲覧範囲と保存期間を制限する。
+3. timer の発火と時間外スキップを確認する。本番の宛先・権限、DB、復旧手順を確認した場合に限り `X_ACCESS_TOKEN` を設定し、`TWEET_DRY_RUN=0` にする。
 
 ## セキュリティ / 運用メモ
 

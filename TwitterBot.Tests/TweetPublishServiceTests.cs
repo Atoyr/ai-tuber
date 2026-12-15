@@ -92,7 +92,7 @@ public class TweetPublishServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task dryrunは公開せず従来どおり直近ツイートに記録する()
+    public async Task dryrunは送信せず公開ログと記憶DBを作成しない()
     {
         var poster = new RecordingPoster();
         var (service, _, memory, log) = Create(poster, dryRun: true, Json("テスト"));
@@ -100,7 +100,9 @@ public class TweetPublishServiceTests : IDisposable
         var outcome = await service.PostOnceAsync(Now);
 
         Assert.Equal(PublishStatus.DryRun, outcome!.Status);
-        Assert.Equal(new[] { "テスト" }, memory.Load().RecentTweets);
+        Assert.Empty(poster.Attempts);
+        Assert.False(File.Exists(memory.Store.DatabasePath));
+        Assert.Empty(log.ReadAll());
         Assert.Empty(log.Unresolved(TweetPublishService.Kind));
     }
 

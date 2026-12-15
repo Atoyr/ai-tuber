@@ -40,7 +40,8 @@ public sealed record LlmUsage(
     long? OutputTokens,
     long? CachedInputTokens = null,
     long? ReasoningTokens = null,
-    bool Completed = true)
+    bool Completed = true,
+    long? CacheCreationTokens = null)
 {
     /// <summary>入力・出力のどちらかが報告されたか。</summary>
     public bool HasTokens => InputTokens is not null || OutputTokens is not null;

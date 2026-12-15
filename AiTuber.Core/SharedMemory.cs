@@ -50,12 +50,12 @@ public partial class SharedMemory
 
     // Compatibility history comes from SQLite. Original JSON is a preserved import source only.
     public MemoryData Load() => Store.LoadLegacy();
-    public MemoryData Load(MemoryAudience audience)
+    public MemoryData Load(MemoryAudience audience, bool readOnly = true)
     {
-        var data = Store.LoadLegacy(audience);
+        var data = Store.LoadLegacy(audience, readOnly);
         // Publishing/reflection context remains bounded even when a large legacy file was imported.
         data.StreamNotes = data.StreamNotes.TakeLast(10).ToList();
-        data.RecentTweets = data.RecentTweets.Take(20).ToList();
+        data.RecentTweets = data.RecentTweets.Take(_recentTweetsKeep).ToList();
         data.RecentPosts = data.RecentPosts.Take(10).ToList();
         return data;
     }
@@ -90,6 +90,22 @@ public partial class SharedMemory
         memory.RecentPosts.Insert(0, new PostNote(now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), title));
         if (memory.RecentPosts.Count > 10) memory.RecentPosts.RemoveRange(10, memory.RecentPosts.Count - 10);
     });
+    internal void RecordPublication(string id, string kind, string text, DateTimeOffset date) =>
+        Store.UpdateLegacy(data =>
+        {
+            if (date.AddDays(Store.Policy.RetentionDays) <= DateTimeOffset.UtcNow) return;
+            if (kind == "tweet")
+            {
+                data.RecentTweets.Insert(0, text);
+                data.RecentTweets = data.RecentTweets.Take(_recentTweetsKeep).ToList();
+            }
+            else
+            {
+                data.RecentPosts.Insert(0, new(date.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), text));
+                data.RecentPosts = data.RecentPosts.Take(10).ToList();
+            }
+        }, id);
+
     public void AddTweet(string text) => Update(memory =>
     {
         memory.RecentTweets.Insert(0, text);

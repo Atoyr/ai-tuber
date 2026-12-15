@@ -10,11 +10,15 @@ namespace Medoz.Voicevox;
 public class AudioPlayer : IDisposable
 {
     private readonly MMDevice _device;
+    private readonly object _gate = new();
+    private bool _disposed, _playing;
+    private readonly Action<float>? _onLevel;
 
     public string DeviceName => _device.FriendlyName;
 
-    public AudioPlayer(string deviceNameFragment)
+    public AudioPlayer(string deviceNameFragment, Action<float>? onLevel = null)
     {
+        _onLevel = onLevel;
         if (string.IsNullOrEmpty(deviceNameFragment))
         {
             throw new ArgumentNullException(nameof(deviceNameFragment), "Device name fragment cannot be null or empty");
@@ -22,14 +26,16 @@ public class AudioPlayer : IDisposable
 
         using var enumerator = new MMDeviceEnumerator();
         var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
-        var index = FindDeviceIndex(devices.Select(d => d.FriendlyName).ToList(), deviceNameFragment);
-        if (index < 0)
+        try
         {
-            throw new InvalidOperationException(
-                $"'{deviceNameFragment}' を含む出力デバイスが見つかりません。\n" +
-                $"利用可能: [{string.Join(", ", devices.Select(d => d.FriendlyName))}]");
+            var names = devices.Select(d => d.FriendlyName).ToList();
+            int index = FindDeviceIndex(names, deviceNameFragment);
+            if (index < 0) throw new InvalidOperationException(
+                $"'{deviceNameFragment}' を含む出力デバイスが見つかりません。\n利用可能: [{string.Join(", ", names)}]");
+            _device = devices[index];
+            devices.RemoveAt(index);
         }
-        _device = devices[index];
+        finally { foreach (var device in devices) device.Dispose(); }
     }
 
     /// <summary>
@@ -38,9 +44,12 @@ public class AudioPlayer : IDisposable
     public static IReadOnlyList<string> GetOutputDeviceNames()
     {
         using var enumerator = new MMDeviceEnumerator();
-        return enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active)
-            .Select(d => d.FriendlyName)
-            .ToList();
+        var names = new List<string>();
+        foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+        {
+            using (device) names.Add(device.FriendlyName);
+        }
+        return names;
     }
 
     internal static int FindDeviceIndex(IReadOnlyList<string> deviceNames, string nameFragment)
@@ -72,6 +81,25 @@ public class AudioPlayer : IDisposable
             throw new ArgumentNullException(nameof(wavData), "Wav data cannot be null or empty");
         }
 
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_playing) throw new InvalidOperationException("音声を再生中です。");
+            _playing = true;
+        }
+        try { await PlayCoreAsync(wavData, onStarted, cancellationToken); }
+        finally
+        {
+            lock (_gate)
+            {
+                _playing = false;
+                if (_disposed) _device.Dispose();
+            }
+        }
+    }
+
+    private async Task PlayCoreAsync(byte[] wavData, Action? onStarted, CancellationToken cancellationToken)
+    {
         using var stream = new MemoryStream(wavData);
         using var reader = new WaveFileReader(stream);
         using var output = new WasapiOut(_device, AudioClientShareMode.Shared, false, 200);
@@ -93,17 +121,35 @@ public class AudioPlayer : IDisposable
         output.Init(reader);
         output.Play();
         onStarted?.Invoke();
-
-        using (cancellationToken.Register(() => output.Stop()))
+        using var levelCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task? levelTask = _onLevel is null ? null : PlaybackLevel.RunAsync(wavData, _onLevel, levelCts.Token);
+        try
         {
-            await tcs.Task;
+            using (cancellationToken.Register(() => output.Stop()))
+            {
+                await tcs.Task;
+            }
+        }
+        finally
+        {
+            levelCts.Cancel();
+            if (levelTask is not null)
+            {
+                try { await levelTask; } catch { /* 口パクの失敗で音声を止めない */ }
+                try { _onLevel!(0); } catch { }
+            }
         }
         cancellationToken.ThrowIfCancellationRequested();
     }
 
     public void Dispose()
     {
-        _device.Dispose();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (!_playing) _device.Dispose();
+        }
         GC.SuppressFinalize(this);
     }
 }

@@ -1,0 +1,11 @@
+{
+  "currency": "USD",
+  "rates": [
+    {
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "inputPerMTok": 0.30,
+      "outputPerMTok": 2.50
+    }
+  ]
+}

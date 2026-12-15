@@ -75,7 +75,7 @@ public static class EvaluationComparison
         SilencesMax = baseline.Silences.Count,
         RepetitionsMax = baseline.Repetitions.Count,
         ModerationRejectsMax = baseline.ModerationRejects,
-        FailuresMax = baseline.Timeouts + baseline.Failures,
+        FailuresMax = baseline.Timeouts + baseline.Failures + (baseline.Faulted ? 1 : 0),
         CommentsDiscardedMax = baseline.CommentsDiscarded.Values.Sum(),
     };
 

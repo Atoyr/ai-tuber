@@ -129,7 +129,7 @@ public sealed class MemorySnapshotRollbackTests : IDisposable
         Assert.True(Assert.Single(store.ListSnapshots()).RemovalPending);
 
         var next = Store(); // a later process
-        next.ReviewList();
+        next.ApplyRetention();
 
         Assert.False(File.Exists(SnapshotFile(next, snapshot)));
         Assert.False(File.Exists(ManifestFile(next, snapshot)));

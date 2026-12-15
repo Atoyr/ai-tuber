@@ -168,7 +168,7 @@ public static class MemorySimilarity
     {
         string text = topic.Length > 1000 ? topic[..1000] : topic;
         text = text.Normalize(NormalizationForm.FormKC).ToLowerInvariant();
-        var words = Regex.Matches(text, @"[\p{L}\p{N}]{2,40}").Select(m => m.Value).ToList();
+        var words = Regex.Matches(text, @"[a-z0-9]{2,40}|[^\W_a-z0-9]{2,40}").Select(m => m.Value).ToList();
         var terms = new List<string>();
         foreach (string word in words)
         {

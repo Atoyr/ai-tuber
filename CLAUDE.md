@@ -1,4 +1,4 @@
-# AITuber (C# / .NET 8)
+# AITuber (C# / .NET 10)
 
 Claude API を頭脳とする AITuber(AIバーチャル配信者)。
 配信でのリアルタイム視聴者対話・ゲーム実況・X(Twitter)への自律投稿を行う。
@@ -37,7 +37,8 @@ Claude API を頭脳とする AITuber(AIバーチャル配信者)。
 ## 必ず守るルール
 
 - **キャラ人格は `PERSONA_DIR` の `soul.md` が唯一の真実** (schema v1: 未配置時のみ旧 `character.md` を警告付きで互換読み込み。両方あれば soul.md のみ)(ペルソナリポジトリで管理)。人格・口調をC#コードにハードコードしない。モード別指示は同ディレクトリの `live_system.md` / `tweet_system.md` に分離
-- **外部投稿・発話を伴うモードは dry-run がデフォルト**。環境変数で明示的に本番化する設計にする
+- TwitterBot・PostX・BlogBot は既定がプレビュー。実投稿は各 DRY_RUN 設定が `0` の場合のみ。Live と実況は音声を出すため、実機と送信先を分けて確認する。
+- Studio の操作は起動ごとの `X-Studio-Token` を使う。記憶は SQLite を使い、旧 JSON は移行用に保全する。Live2D の変更時は `Studio/Live2DWeb` で `npm ci` と `npm run build` を実行して配布 JS を更新する。
 - **禁止ワードフィルタ(ModerationFilter)は Live / Twitter / GameCommentary で共通のクラスを使う**
 - プラットフォーム依存部(コメント取得元、投稿先)はインターフェースで抽象化する(例: `ICommentSource`)
 - APIキー・トークンは環境変数から取得。コード・リポジトリに含めない

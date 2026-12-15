@@ -114,4 +114,49 @@ public class ProviderContractTests
                 Content = new StringContent("""{"error":{"message":"x"}}""", Encoding.UTF8, "application/json"),
             });
     }
+
+    private sealed class Models : HttpMessageHandler
+    {
+        public int Calls;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.EndsWith("/models", request.RequestUri!.AbsoluteUri);
+            Assert.DoesNotContain("secret", request.RequestUri.AbsoluteUri);
+            var (name, value) = request.RequestUri.Host switch
+            {
+                "api.anthropic.com" => ("x-api-key", "claude-secret"),
+                "api.openai.com" => ("Authorization", "Bearer openai-secret"),
+                "generativelanguage.googleapis.com" => ("x-goog-api-key", "gemini-secret"),
+                _ => throw new InvalidOperationException()
+            };
+            Assert.Equal(value, Assert.Single(request.Headers.GetValues(name)));
+            Assert.Single(request.Headers.Where(h => h.Key.ToLowerInvariant() is "authorization" or "x-api-key" or "x-goog-api-key"));
+            return Task.FromResult(new HttpResponseMessage {
+                Content = new StringContent(name == "x-goog-api-key"
+                    ? """{"models":[{"name":"models/sample"}]}"""
+                    : """{"data":[{"id":"sample"}]}""")
+            });
+        }
+    }
+
+    [Fact]
+    public async Task SharedTransportKeepsCredentialsLocalAndRejectsUnknownRolesBeforeSending()
+    {
+        var handler = new Models();
+        using var http = new HttpClient(handler);
+        IChatClient[] providers = [
+            new ClaudeClient("claude-secret", "a", http),
+            new OpenAIClient("openai-secret", "b", http),
+            new GeminiClient("gemini-secret", "c", http)
+        ];
+        foreach (var client in providers)
+        {
+            Assert.Equal("sample", Assert.Single(await client.GetModelsAsync()));
+            await Assert.ThrowsAsync<ArgumentException>(() => client.GenerateAsync("", [new("tool", "ignore")]));
+        }
+        Assert.Empty(http.DefaultRequestHeaders);
+        Assert.Equal(3, handler.Calls);
+    }
 }

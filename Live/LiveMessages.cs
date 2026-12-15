@@ -29,6 +29,24 @@ public static class LiveMessages
                CommentsOpen + "\n" + string.Join("\n", lines) + "\n" + CommentsClose;
     }
 
+    public static IReadOnlyList<Comment> ForDisplay(IEnumerable<Comment> comments, AiTuber.Core.ModerationFilter filter)
+        => AllowedComments(comments, filter).Select(c => c with { Id = null, ViewerId = null }).ToArray();
+
+    // 選択前には重複・連投判定用の ID を保持し、表示イベントを生成する時点で取り除く。
+    internal static IEnumerable<Comment> AllowedComments(IEnumerable<Comment> comments, AiTuber.Core.ModerationFilter filter)
+    {
+        bool Allowed(string text) => filter.Check(text, AiTuber.Core.ModerationPurpose.LiveSpeech).Allowed;
+        return comments.Select(CommentLimits.Normalize).OfType<Comment>()
+            .Where(c => Allowed(c.Author) && Allowed(c.Message) && Allowed(c.Author + c.Message));
+    }
+
+    public static void CommitTurn(List<ChatMessage> history, string user, string reply, int turns)
+    {
+        history.Add(new("user", user));
+        history.Add(new("assistant", reply));
+        TrimHistory(history, turns);
+    }
+
     /// <summary>会話履歴を直近 historyTurns ターン (user+assistant で historyTurns*2 件) に切り詰める</summary>
     public static void TrimHistory(List<ChatMessage> history, int historyTurns)
     {

@@ -37,11 +37,11 @@ public sealed class VoicevoxSpeaker : IPlaybackAwareSpeaker, IDisposable
     private async Task SpeakCoreAsync(string text, Action? onPlaybackStarted, CancellationToken ct)
     {
         int styleId = _speakerId;
-        string body = text;
+        string body = EmotionTagParser.StripTags(text);
+        if (body.Length == 0) return;
         if (_styleMap is not null)
         {
             EmotionParseResult parsed = EmotionTagParser.Parse(text);
-            body = parsed.Text.Length > 0 ? parsed.Text : text;
             styleId = _styleMap.Resolve(parsed.Emotion);
         }
         byte[] wav = await _voicevox.SynthesizeAsync(body, styleId, ct);

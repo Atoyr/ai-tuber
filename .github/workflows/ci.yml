@@ -28,8 +28,32 @@ jobs:
       - name: Test
         run: dotnet test AiTuber.sln -c Release --no-build --verbosity normal
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: Studio/Live2DWeb/package-lock.json
+
+      - name: Verify Live2D bundle
+        working-directory: Studio/Live2DWeb
+        run: |
+          npm ci && npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $expected = git rev-parse HEAD:Studio/wwwroot/potofu-live2d-runtime.js
+          $actual = git hash-object --no-filters ../wwwroot/potofu-live2d-runtime.js
+          if (!$actual -or $actual -ne $expected) { throw "Live2D bundle differs from HEAD" }
+
+      - name: Local-only smoke tests
+        run: |
+          dotnet build MemoryTool -c Debug --no-restore &&
+            node AiTuber.Core.Tests/memory-cli-smoke.cjs &&
+            node AiTuber.Core.Tests/memory-encryption-cli-smoke.cjs &&
+            node scripts/cli-safety-smoke.cjs &&
+            node scripts/readiness-probe-smoke.cjs &&
+            node --test Studio.Tests/potofu-live2d-mouth.test.mjs
+
   publish-twitterbot-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -43,6 +67,10 @@ jobs:
           -c Release -r linux-arm64 --self-contained
           -p:PublishSingleFile=true
           -o publish/twitterbot
+
+      - name: Check bundled native SQLite on ARM64
+        working-directory: publish/twitterbot
+        run: ./TwitterBot --check-sqlite
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

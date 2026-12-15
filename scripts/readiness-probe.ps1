@@ -60,7 +60,7 @@ if (-not $knownProvider) { Add-Result 'llm' 'LLM_PROVIDER' 'blocker' 'unknown pr
 $keyName = switch ($provider.ToLowerInvariant()) { 'gemini' { 'GEMINI_API_KEY' } 'openai' { 'OPENAI_API_KEY' } default { 'ANTHROPIC_API_KEY' } }
 Add-Result 'llm' "LLM_PROVIDER" 'info' $provider
 Add-Result 'llm' "$keyName (selected provider)" ($(if (Get-Setting $keyName) { 'ok' } else { 'blocker' })) ($(if (Get-Setting $keyName) { 'set' } else { 'unset' }))
-foreach ($n in 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'YOUTUBE_API_KEY', 'X_API_KEY', 'X_ACCESS_TOKEN') {
+foreach ($n in 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'YOUTUBE_API_KEY', 'X_ACCESS_TOKEN') {
     if ($n -ne $keyName) { Add-Result 'secrets' $n 'info' ($(if (Get-Setting $n) { 'set' } else { 'unset' })) }
 }
 foreach ($n in 'LLM_PRICE_INPUT_PER_MTOK', 'LLM_PRICE_OUTPUT_PER_MTOK', 'LLM_PRICING_FILE', 'LLM_BUDGET_COST', 'LLM_BUDGET_TOKENS') {
@@ -68,8 +68,9 @@ foreach ($n in 'LLM_PRICE_INPUT_PER_MTOK', 'LLM_PRICE_OUTPUT_PER_MTOK', 'LLM_PRI
 }
 foreach ($n in 'TWEET_DRY_RUN', 'BLOG_DRY_RUN') {
     $v = Get-Setting $n
-    $production = -not [string]::IsNullOrEmpty($v) -and $v -cne '1'
-    Add-Result 'safety' $n ($(if ($production) { 'blocker' } else { 'ok' })) ($(if ($production) { 'PRODUCTION (only unset or exactly 1 is dry-run)' } else { 'dry-run' }))
+    if ([string]::IsNullOrEmpty($v) -or $v -ceq '1') { Add-Result 'safety' $n 'ok' 'dry-run' }
+    elseif ($v -ceq '0') { Add-Result 'safety' $n 'blocker' 'PRODUCTION' }
+    else { Add-Result 'safety' $n 'blocker' 'invalid (expected 0 or 1)' }
 }
 $lowLatency = Get-Setting 'LIVE_LOW_LATENCY_SPEECH'
 Add-Result 'safety' 'LIVE_LOW_LATENCY_SPEECH' ($(if ($lowLatency -eq '1') { 'warn' } else { 'ok' })) ($(if ($lowLatency -eq '1') { 'low latency (spoken text cannot be retracted)' } else { 'full-text review before speech' }))
@@ -147,9 +148,14 @@ try {
 $obsInstalled = @("$env:ProgramFiles\obs-studio\bin\64bit\obs64.exe", "${env:ProgramFiles(x86)}\obs-studio\bin\64bit\obs64.exe") | Where-Object { $_ -and (Test-Path $_) }
 Add-Result 'obs' 'OBS Studio' ($(if ($obsInstalled) { 'ok' } else { 'blocker' })) ($(if ($obsInstalled) { 'installed' + $(if (Get-Process obs64 -ErrorAction SilentlyContinue) { ', running' } else { ', not running' }) } else { 'not found in Program Files' }))
 $port = Get-Setting 'STUDIO_PORT'; if ([string]::IsNullOrEmpty($port)) { $port = '5100' }
-$tcp = New-Object System.Net.Sockets.TcpClient
-try { $inUse = $tcp.ConnectAsync('127.0.0.1', [int]$port).Wait(500) } catch { $inUse = $false } finally { $tcp.Dispose() }
-Add-Result 'studio' "port $port" 'info' ($(if ($inUse) { 'something is listening (Studio already running?)' } else { 'free' }))
+$portNumber = 0
+if (-not [int]::TryParse($port, [ref]$portNumber) -or $portNumber -lt 1 -or $portNumber -gt 65535) {
+    Add-Result 'studio' 'STUDIO_PORT' 'blocker' 'invalid TCP port'
+} else {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try { $inUse = $tcp.ConnectAsync('127.0.0.1', [int]$port).Wait(500) } catch { $inUse = $false } finally { $tcp.Dispose() }
+    Add-Result 'studio' "port $port" 'info' ($(if ($inUse) { 'something is listening (Studio already running?)' } else { 'free' }))
+}
 
 # --- report ---
 $results | Format-Table -AutoSize | Out-String -Width 220 | Write-Output

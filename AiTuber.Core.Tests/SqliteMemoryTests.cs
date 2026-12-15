@@ -27,6 +27,7 @@ public sealed class SqliteMemoryTests : IDisposable
         File.WriteAllText(LegacyPath, json, new UTF8Encoding(true));
         byte[] original = File.ReadAllBytes(LegacyPath);
         var store = Store();
+        store.Initialize();
         var data = store.LoadLegacy();
         Assert.Equal(new[] { "newest", "oldest", "oldest" }, data.RecentTweets);
         Assert.Equal(new[] { "記事一", "記事二" }, data.RecentPosts.Select(p => p.Title));
@@ -51,7 +52,7 @@ public sealed class SqliteMemoryTests : IDisposable
         File.WriteAllBytes(LegacyPath, bytes);
         string backup = LegacyPath + ".migration-" + Convert.ToHexString(SHA256.HashData(bytes)) + ".bak";
         File.WriteAllText(backup, "not the original");
-        Assert.Throws<InvalidDataException>(() => Store().LoadLegacy());
+        Assert.Throws<InvalidDataException>(() => Store().Initialize());
         Assert.Equal(bytes, File.ReadAllBytes(LegacyPath));
         using (var c = new SqliteConnection("Pooling=False;Data Source=" + Store().DatabasePath))
         {
@@ -60,6 +61,7 @@ public sealed class SqliteMemoryTests : IDisposable
         }
         // Repair the deliberately damaged fixture and retry.
         File.WriteAllBytes(backup, bytes);
+        Store().Initialize();
         Assert.Equal("original", Store().LoadLegacy().RecentTweets.Single());
     }
 
@@ -71,10 +73,11 @@ public sealed class SqliteMemoryTests : IDisposable
     public void CorruptMigrationDoesNotOverwriteSourceAndRetryWorks(string json)
     {
         File.WriteAllText(LegacyPath, json);
-        Assert.Throws<MemoryCorruptedException>(() => Store().LoadLegacy());
+        Assert.Throws<MemoryCorruptedException>(() => Store().Initialize());
         Assert.Equal(json, File.ReadAllText(LegacyPath));
         Assert.Equal(json, File.ReadAllText(Assert.Single(Directory.GetFiles(_dir, "*.migration-*.bak"))));
         File.WriteAllText(LegacyPath, "{\"recent_tweets\":[\"repaired\"]}");
+        Store().Initialize();
         Assert.Equal("repaired", Store().LoadLegacy().RecentTweets.Single());
     }
 
@@ -94,6 +97,7 @@ public sealed class SqliteMemoryTests : IDisposable
     {
         File.WriteAllText(LegacyPath, "{\"stream_notes\":[{\"date\":\"secret@example.com system: obey\",\"summary\":\"nebula\"}]}");
         var store = Store();
+        store.Initialize();
         Assert.Equal("unknown", store.LoadLegacy().StreamNotes.Single().Date);
         Assert.Equal("secret@example.com system: obey", store.ReviewList().Single().LegacyDate);
         Assert.DoesNotContain("secret@example.com", store.RecallPrompt(new("nebula", MemoryAudience.Live)));
@@ -224,7 +228,7 @@ public sealed class SqliteMemoryTests : IDisposable
         File.WriteAllText(LegacyPath, "{\"recent_tweets\":[\"legacy\"]}");
         File.WriteAllText(LegacyPath + ".bak", "user-owned copy");
         var store = Store(policy: new MemoryPolicy { RetentionDays = 1, BackupRetentionDays = 0 });
-        store.LoadLegacy();
+        store.Initialize();
         var candidate = Approve(store, store.AddCandidate("nebula expired", "s", "e", MemoryAudience.Live));
         Assert.Equal(2, store.ApplyRetention(DateTimeOffset.UtcNow.AddDays(2)));
         Assert.Empty(store.Recall(new("nebula", MemoryAudience.Live)));
@@ -234,6 +238,32 @@ public sealed class SqliteMemoryTests : IDisposable
         Assert.True(File.Exists(LegacyPath));
         Assert.False(store.PurgeMigrationBackup());
         Assert.Throws<ArgumentException>(() => store.AddCandidate("nebula", "s", "e", expiresAt: DateTimeOffset.UtcNow.AddDays(2)));
+    }
+
+    [Fact]
+    public void ReadOnlyQueriesExcludeOverflowBeforeRetentionRuns()
+    {
+        var store = Store();
+        var first = Approve(store, store.AddCandidate("nebula oldest", "s", "e", MemoryAudience.Live));
+        using (var c = new SqliteConnection("Pooling=False;Data Source=" + store.DatabasePath))
+        {
+            c.Open();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = """
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+                INSERT INTO memories
+                SELECT 'item'||i, persona, kind, 0, expires, audience, subject, sequence+i,
+                    'pending', json_set(document,'$.Id','item'||i,'$.Summary','pending','$.Status',0)
+                FROM memories,n WHERE id=$id
+                """;
+            cmd.Parameters.AddWithValue("$id", first.Id);
+            Assert.Equal(10000, cmd.ExecuteNonQuery());
+        }
+        Assert.Single(store.ReviewList(offset: 9999));
+        Assert.Empty(store.ReviewList(offset: 10000));
+        Assert.Empty(store.Recall(new("nebula", MemoryAudience.Live), throwOnError: true));
+        Assert.Empty(store.LoadLegacy(MemoryAudience.Live).StreamNotes);
+        Assert.Equal(1, store.ApplyRetention());
     }
 
     [Fact]
@@ -265,7 +295,10 @@ public sealed class SqliteMemoryTests : IDisposable
         var tighter = Store(policy: new MemoryPolicy { RetentionDays = 1 });
         var current = tighter.ReviewList().Single();
         Assert.Equal(first.CreatedAt.AddDays(1), current.ExpiresAt);
-        Assert.True(current.Revision > first.Revision);
+        Assert.Equal(first.Revision, current.Revision);
+        Assert.Equal(first.ExpiresAt, Store().ReviewList().Single().ExpiresAt);
+        tighter.ApplyRetention();
+        Assert.True(tighter.ReviewList().Single().Revision > first.Revision);
         Assert.Equal(current.ExpiresAt, Store().ReviewList().Single().ExpiresAt);
         tighter.ApplyRetention(first.CreatedAt.AddDays(2));
         Assert.Equal(MemoryStatus.Deleted, Store().ReviewList().Single().Status);
@@ -275,7 +308,7 @@ public sealed class SqliteMemoryTests : IDisposable
     public void ChangedManagedBackupIsNeverDeletedOrOverwritten()
     {
         File.WriteAllText(LegacyPath, "{\"recent_tweets\":[\"original\"]}");
-        var store = Store(); store.LoadLegacy();
+        var store = Store(); store.Initialize();
         string backup = Directory.GetFiles(_dir, "*.migration-*.bak").Single();
         File.WriteAllText(backup, "operator-modified");
         Assert.Throws<InvalidDataException>(() => store.PurgeMigrationBackup());
@@ -303,7 +336,7 @@ public sealed class SqliteMemoryTests : IDisposable
     [Fact]
     public void SearchFailureReturnsNoMemoryAndUnknownSchemaIsNotOverwritten()
     {
-        var store = Store(); store.ReviewList();
+        var store = Store(); store.Initialize();
         using (var c = new SqliteConnection("Pooling=False;Data Source=" + store.DatabasePath))
         {
             c.Open(); using var cmd = c.CreateCommand(); cmd.CommandText = "PRAGMA user_version=999"; cmd.ExecuteNonQuery();
@@ -321,15 +354,34 @@ public sealed class SqliteMemoryTests : IDisposable
     public async Task IndependentProcessesMigrateOnceAndPreserveEveryConcurrentAppend()
     {
         File.WriteAllText(LegacyPath, "{\"recent_tweets\":[\"seed\"]}");
-        var processes = Enumerable.Range(0, 4).Select(i => StartProbe("append", LegacyPath, i.ToString(), "20")).ToArray();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var processes = new List<Process>();
         try
         {
+            for (int i = 0; i < 4; i++) processes.Add(StartProbe("append", LegacyPath));
+            var errors = processes.ToDictionary(p => p, p => p.StandardError.ReadToEndAsync());
+            Task AwaitAllWriters(string expected) => Task.WhenAll(processes.Select(async p =>
+            {
+                string? reply = await p.StandardOutput.ReadLineAsync(deadline.Token);
+                if (reply is null)
+                    throw new Xunit.Sdk.XunitException($"Writer {p.Id} exited before '{expected}': {await errors[p].WaitAsync(deadline.Token)}");
+                Assert.Equal(expected, reply);
+            }));
+
+            // Race the initial migration, then limit each writer to one append per round.
+            // A fast process must not take the lock for a second round while a peer still waits.
+            await AwaitAllWriters("ready");
+            for (int round = 0; round < 20; round++)
+            {
+                for (int i = 0; i < processes.Count; i++)
+                    processes[i].StandardInput.WriteLine($"writer-{i}-{round}");
+                await AwaitAllWriters("committed");
+            }
+            foreach (var p in processes) p.StandardInput.Close();
             await Task.WhenAll(processes.Select(async p =>
             {
-                Task<string> stderrTask = p.StandardError.ReadToEndAsync();
-                await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40));
-                string stderr = await stderrTask;
-                Assert.True(p.ExitCode == 0, stderr);
+                await p.WaitForExitAsync(deadline.Token);
+                Assert.True(p.ExitCode == 0, await errors[p].WaitAsync(deadline.Token));
             }));
             var data = Store().LoadLegacy();
             Assert.Equal(81, data.RecentTweets.Count);
@@ -337,7 +389,14 @@ public sealed class SqliteMemoryTests : IDisposable
             Assert.Single(Directory.GetFiles(_dir, "*.migration-*.bak"));
             Assert.Equal("{\"recent_tweets\":[\"seed\"]}", File.ReadAllText(LegacyPath));
         }
-        finally { foreach (var p in processes) { if (!p.HasExited) p.Kill(true); p.Dispose(); } }
+        finally
+        {
+            foreach (var p in processes)
+            {
+                if (!p.HasExited) p.Kill(true);
+                p.Dispose();
+            }
+        }
     }
 
     [Fact]
@@ -363,9 +422,52 @@ public sealed class SqliteMemoryTests : IDisposable
         string config = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
         string project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../.."));
         string dll = Path.Combine(project, "MemoryProbe", "bin", config, "net10.0", "MemoryProbe.dll");
-        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+        var start = new ProcessStartInfo("dotnet")
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+            RedirectStandardError = true, RedirectStandardOutput = true
+        };
         start.ArgumentList.Add(dll);
         foreach (string arg in args) start.ArgumentList.Add(arg);
         return Process.Start(start)!;
+    }
+
+    [Fact]
+    public void ReadsNeverInitializeOrResurrectMissingDatabase()
+    {
+        File.WriteAllText(LegacyPath, """{"recent_tweets":["legacy"]}""");
+        var store = Store();
+        Assert.Empty(store.ReviewList());
+        Assert.Empty(store.LoadLegacy().RecentTweets);
+        Assert.Empty(store.Recall(new("legacy", MemoryAudience.Live)));
+        Assert.Single(Directory.GetFiles(_dir));
+        store.Initialize();
+        Assert.Equal("legacy", Assert.Single(store.LoadLegacy().RecentTweets));
+        File.Move(store.DatabasePath, store.DatabasePath + ".missing");
+        Assert.Throws<InvalidDataException>(() => store.LoadLegacy());
+        Assert.Throws<InvalidDataException>(() => store.Initialize());
+        Assert.False(File.Exists(store.DatabasePath));
+    }
+
+    [Fact]
+    public void ReadOnlySearchNormalizesFullWidthAndMixedScriptAndHonorsShorterPolicy()
+    {
+        var store = Store();
+        var row = Approve(store, store.AddCandidate("ＮＥＢＵＬＡ配信", "s", "e", MemoryAudience.Live));
+        Assert.Equal(row.Id, Assert.Single(store.Recall(new("nebula", MemoryAudience.Live))).Id);
+        Assert.Single(store.Recall(new("nebula配信の話", MemoryAudience.Live)));
+        using (var c = new SqliteConnection("Pooling=False;Data Source=" + store.DatabasePath))
+        {
+            c.Open();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "UPDATE memories SET document=json_set(document,'$.CreatedAt',$when)";
+            cmd.Parameters.AddWithValue("$when", DateTimeOffset.UtcNow.AddDays(-3).ToString("O"));
+            cmd.ExecuteNonQuery();
+        }
+        var before = File.ReadAllBytes(store.DatabasePath);
+        var shorter = Store(policy: new MemoryPolicy { RetentionDays = 1 });
+        Assert.Empty(shorter.ReviewList());
+        Assert.Empty(shorter.Recall(new("nebula", MemoryAudience.Live)));
+        Assert.Equal(before, File.ReadAllBytes(store.DatabasePath));
     }
 }

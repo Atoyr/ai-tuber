@@ -337,4 +337,13 @@ public sealed class EvaluationE2ETests : IDisposable
             }
         }
     }
+    [Fact]
+    public void MetadataOnlyRecordingDoesNotRetainReappearingNames()
+    {
+        using var observation = new SessionObservation(new SessionRecordHeader(), omitText: true);
+        observation.Observe(new ReplySpoken(DateTimeOffset.Now, "viewer display name"));
+        observation.Observe(new SessionNotice(DateTimeOffset.Now, "info", "viewer display name"));
+        Assert.Equal(2, observation.Events().Count);
+        Assert.All(observation.Events(), e => { Assert.Null(e.Text); Assert.Null(e.Detail); });
+    }
 }

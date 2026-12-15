@@ -41,7 +41,7 @@ public sealed class GitBlogPublisher : IBlogPublisher
 
     public GitBlogPublisher(string repoPath)
     {
-        if (string.IsNullOrWhiteSpace(repoPath) || !Directory.Exists(Path.Combine(repoPath, ".git")))
+        if (string.IsNullOrWhiteSpace(repoPath) || !Path.Exists(Path.Combine(repoPath, ".git")))
         {
             throw new ArgumentException(
                 $"BLOG_REPO_PATH が git リポジトリではありません: '{repoPath}' (ai-tuber-blogs をクローンしたパスを指定してください)",
@@ -50,15 +50,43 @@ public sealed class GitBlogPublisher : IBlogPublisher
         _repoPath = repoPath;
     }
 
-    public async Task PublishAsync(BlogPost post, CancellationToken ct = default)
+    private sealed record Destination(string Branch, string Remote, string Url);
+    private Destination? _expected;
+
+    private async Task<Destination> DestinationAsync(CancellationToken ct)
+    {
+        string branch = (await RunGitAsync(ct, "symbolic-ref", "--short", "HEAD")).Trim();
+        string remote = (await RunGitAsync(ct, "config", "--get", $"branch.{branch}.remote")).Trim();
+        string merge = (await RunGitAsync(ct, "config", "--get", $"branch.{branch}.merge")).Trim();
+        string url = (await RunGitAsync(ct, "remote", "get-url", "--push", "--all", remote)).Trim();
+        if (merge != $"refs/heads/{branch}" || remote.StartsWith('-') || url.Length == 0 || url.Contains('\n'))
+            throw new InvalidOperationException("公開ブランチまたは送信先が不明です。");
+        return new(branch, remote, url);
+    }
+
+    public async Task PreflightAsync(CancellationToken ct)
+    {
+        await RequireCleanAsync(ct);
+        _expected = await DestinationAsync(ct);
+    }
+
+    public Task PublishAsync(BlogPost post, CancellationToken ct = default) => PublishWithIdAsync(post, ct);
+
+    public async Task<string?> PublishWithIdAsync(BlogPost post, CancellationToken ct = default)
     {
         string relative;
+        string commit;
+        Destination target;
         string? path = null;
         string? headBefore = null;
         bool staged = false;
         bool commitStarted = false;
         try
         {
+            target = await DestinationAsync(ct);
+            if (_expected is not null && target != _expected)
+                throw new PublishRejectedException("生成中に送信先が変わりました。");
+            await RequireCleanAsync(ct);
             // リモートの先行変更 (手動記事追加など) と衝突しないよう、書き込む前に最新化する
             await RunGitAsync(ct, "pull", "--ff-only");
             await RequireCleanAsync(ct);
@@ -81,6 +109,12 @@ public sealed class GitBlogPublisher : IBlogPublisher
             // 記事ファイルだけをコミットする (他のステージ内容を巻き込まない)
             await RunGitAsync(ct, "commit", "-m", $"post: {post.Title}", "--", relative);
             ct.ThrowIfCancellationRequested();
+            commit = (await RunGitAsync(ct, "rev-parse", "HEAD")).Trim();
+            if ((await RunGitAsync(ct, "rev-parse", commit + "^")).Trim() != headBefore ||
+                (await RunGitAsync(ct, "diff", "--name-only", headBefore, commit)).Trim() != relative ||
+                (await RunGitAsync(ct, "diff", "--cached", "--name-only")).Trim().Length != 0 ||
+                await DestinationAsync(ct) != target)
+                throw new InvalidOperationException("コミットまたは送信先が変更されました。");
         }
         catch (PublishRejectedException)
         {
@@ -107,8 +141,8 @@ public sealed class GitBlogPublisher : IBlogPublisher
         }
 
         // push の失敗・中断・タイムアウトはリモートに反映されたか分からない = 成否不明として伝播する
-        await RunGitAsync(ct, "push");
-        Console.WriteLine($"[公開完了] {relative}");
+        await RunGitAsync(ct, "push", "--no-follow-tags", "--", target.Remote, $"{commit}:refs/heads/{target.Branch}");
+        return commit;
     }
 
     /// <summary>以前の失敗の残骸 (未 push コミット・ステージ・記事ディレクトリの変更) があれば拒否する。</summary>
@@ -198,10 +232,13 @@ public sealed class GitBlogPublisher : IBlogPublisher
         var startInfo = new ProcessStartInfo("git")
         {
             WorkingDirectory = _repoPath,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
         };
+        startInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        startInfo.Environment["GCM_INTERACTIVE"] = "never";
         foreach (string arg in args)
         {
             startInfo.ArgumentList.Add(arg);
@@ -209,12 +246,15 @@ public sealed class GitBlogPublisher : IBlogPublisher
 
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("git を起動できませんでした");
+        process.StandardInput.Close();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(60));
         // stdout と stderr を並行して読む (片方のバッファが詰まってのデッドロックを防ぐ)
         Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
         Task<string> stderrTask = process.StandardError.ReadToEndAsync();
         try
         {
-            await process.WaitForExitAsync(ct);
+            await process.WaitForExitAsync(deadline.Token);
         }
         catch (OperationCanceledException)
         {
@@ -230,12 +270,12 @@ public sealed class GitBlogPublisher : IBlogPublisher
             throw;
         }
         string stdout = await stdoutTask;
-        string stderr = await stderrTask;
+        await stderrTask;
 
         if (process.ExitCode != 0)
         {
             throw new InvalidOperationException(
-                $"git {string.Join(' ', args)} が失敗しました (exit {process.ExitCode}):\n{stderr}\n{stdout}");
+                $"git {args[0]} が失敗しました (exit {process.ExitCode})");
         }
         return stdout;
     }

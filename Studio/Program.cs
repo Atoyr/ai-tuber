@@ -25,7 +25,14 @@ using Medoz.Voicevox;
 //   dotnet run --project Studio            # ブラウザで http://127.0.0.1:5100 を開く
 //   dotnet run --project Studio -- --open  # 既定ブラウザを自動で開く
 
-int port = int.TryParse(Environment.GetEnvironmentVariable("STUDIO_PORT"), out int p) ? p : 5100;
+int port = 5100;
+if (Environment.GetEnvironmentVariable("STUDIO_PORT") is { Length: > 0 } portText &&
+    (!int.TryParse(portText, out port) || port is < 1 or > 65535))
+{
+    Console.Error.WriteLine("STUDIO_PORT は 1〜65535 の整数で指定してください。");
+    Environment.ExitCode = 1;
+    return;
+}
 string listenUrl = $"http://127.0.0.1:{port}";
 
 // wwwroot は出力ディレクトリへコピーされたものを使う (作業ディレクトリはリポジトリルート想定のため)
@@ -38,11 +45,14 @@ builder.WebHost.UseUrls(listenUrl);
 builder.Logging.SetMinimumLevel(LogLevel.Warning); // コンソールは会話ログ主体にする
 
 // --- サービス構築 (ハンドラは薄く、ロジックはサービスクラスに置く) ---
-var settingsStore = new StudioSettingsStore();
+var dataRoot = AppConfig.LoadFromEnvironment().DataDir;
+var settingsStore = new StudioSettingsStore(Path.Combine(dataRoot, "studio.json"));
 var broker = new EventBroker();
 var guard = new StudioRequestGuard(port);
 // 配信と実況の発話資源を1つの調停役で排他する (別プロセスとも data/locks/speech.lock で排他)
-var coordinator = SessionCoordinator.WithSpeechLock(AppConfig.LoadFromEnvironment().DataDir);
+var coordinator = SessionCoordinator.WithSpeechLock(dataRoot);
+
+var audioDependencies = new SessionDependencies(broker.PublishLevel);
 
 // LiveEvent → SSE。SessionStateChanged は state イベントとして別経路で合成して流す
 StudioStateNotifier? notifier = null;
@@ -57,7 +67,7 @@ var liveHost = new LiveSessionHost(settingsStore, liveEvent =>
     {
         notifier?.PublishIfChanged();
     }
-}, coordinator);
+}, coordinator, audioDependencies);
 // ゲーム実況イベント → SSE (発話は commentary、診断は log、状態変化は state)
 var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
 {
@@ -73,7 +83,7 @@ var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
             notifier?.PublishIfChanged();
             break;
     }
-}, coordinator);
+}, coordinator, audioDependencies);
 // 統合セッション (コメント + 画面を単一の発話経路で話す)。字幕は実際の再生開始に合わせた subtitle イベント
 var unifiedHost = new UnifiedSessionHost(settingsStore, unifiedEvent =>
 {
@@ -86,11 +96,12 @@ var unifiedHost = new UnifiedSessionHost(settingsStore, unifiedEvent =>
     {
         notifier?.PublishIfChanged();
     }
-}, coordinator);
+}, coordinator, audioDependencies);
 var launcher = new AppLauncher(new ProcessRunner(), AppConfig.LoadFromEnvironment);
 notifier = new StudioStateNotifier(broker, launcher, liveHost, commentaryHost, unifiedHost);
 
 builder.Services.AddSingleton(settingsStore);
+builder.Services.AddSingleton(coordinator);
 builder.Services.AddSingleton<MemoryMaintenanceService>();
 builder.Services.AddHostedService(services => services.GetRequiredService<MemoryMaintenanceService>());
 builder.Services.AddSingleton(broker);
@@ -105,9 +116,124 @@ var app = builder.Build();
 // Host / Origin / 操作トークンの検証 (静的ファイルを含む全要求の前段)
 app.Use((context, next) => guard.InvokeAsync(context, () => next(context)));
 
+// Only the configured loopback avatar origin and Studio itself may be framed.
+string? avatarOrigin = Uri.TryCreate(launcher.PurupuruUrl, UriKind.Absolute, out var avatarUri) &&
+    avatarUri.Scheme is "http" or "https" && avatarUri.IsLoopback && avatarUri.UserInfo.Length == 0
+    ? avatarUri.GetLeftPart(UriPartial.Authority) : null;
+app.Use(async (context, next) =>
+{
+    context.Response.Headers.ContentSecurityPolicy =
+        "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; " +
+        "script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: blob:; worker-src 'self' blob:; " +
+        $"frame-src 'self' {avatarOrigin};";
+    await next(context);
+});
+
+static bool SafeAsset(string path, long maximum)
+{
+    if (!File.Exists(path) || new FileInfo(path).Length > maximum) return false;
+    for (string? part = Path.GetFullPath(path); part is not null; part = Path.GetDirectoryName(part))
+        if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0) return false;
+    return true;
+}
+
 app.UseDefaultFiles();  // / → wwwroot/index.html
 app.UseStaticFiles();
-app.MapMemoryEndpoints(settingsStore);
+PersonaPackage CurrentPersona() => coordinator.ActiveRuntime?.Package ??
+    PersonaPackage.Load(settingsStore.Current().PersonaDir ?? AppConfig.LoadFromEnvironment().PersonaDir, onWarning: _ => { });
+
+string? ModelPath(PersonaPackage persona)
+{
+    string? relative = persona.Manifest.Avatar?.Live2DModel ??
+        (persona.Manifest.Slug == "potofu" ? "assets/live2d/potofu.model3.json" : null);
+    return relative is null ? null : Path.Combine(persona.DirectoryPath, relative);
+}
+
+string PngPath(PersonaPackage persona, string name) => Path.Combine(persona.DirectoryPath,
+    persona.Manifest.Avatar?.PngPath(name) ?? Path.Combine("assets", "avatar", name));
+
+IResult AvatarImage(string name)
+{
+    if (name is not ("base.png" or "eyes-closed-draft.png" or "mouth-open-reference.png")) return Results.NotFound();
+    try
+    {
+        var path = PngPath(CurrentPersona(), name);
+        return SafeAsset(path, 32 * 1024 * 1024) ? Results.File(path, "image/png") : Results.NotFound();
+    }
+    catch (Exception ex) when (ex is PersonaLoadException or IOException or UnauthorizedAccessException) { return Results.NotFound(); }
+}
+app.MapGet("/potofu/{name}", AvatarImage);
+app.MapGet("/avatar/png/{name}", AvatarImage);
+app.MapGet("/avatar/png", () => Results.File(Path.Combine(app.Environment.WebRootPath, "potofu.html"), "text/html; charset=utf-8"));
+app.MapGet("/avatar/live2d", () => Results.File(Path.Combine(app.Environment.WebRootPath, "potofu-live2d.html"), "text/html; charset=utf-8"));
+
+// Expose only files listed in the model manifest.
+app.MapGet("/api/live2d/manifest", () =>
+{
+    try
+    {
+        var persona = CurrentPersona();
+        string? path = ModelPath(persona);
+        if (path is null || !File.Exists(path)) return Results.NotFound();
+        var assets = Medoz.Studio.Live2D.Live2DAssets.Load(path);
+        return Results.Json(new { model = "/api/live2d/model/" + Uri.EscapeDataString(assets.ManifestName),
+            expressionMap = persona.Manifest.Avatar?.ExpressionMap?.ToDictionary(k => k.Key.ToLowerInvariant(), v => v.Value) });
+    }
+    catch (Exception e) when (e is PersonaLoadException or InvalidDataException or IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    {
+        return Results.Problem("Live2D model assets could not be loaded.", statusCode: 503);
+    }
+});
+string? SdkPath()
+{
+    try
+    {
+        string? sdk = Environment.GetEnvironmentVariable("CUBISM_WEB_SDK_DIR");
+        string sdkConfig = Path.Combine(dataRoot, "live2d.json");
+        if (string.IsNullOrWhiteSpace(sdk) && File.Exists(sdkConfig))
+        {
+            if (!SafeAsset(sdkConfig, 65536)) return null;
+            using var config = JsonDocument.Parse(File.ReadAllText(sdkConfig));
+            if (config.RootElement.TryGetProperty("sdkDirectory", out var value) && value.ValueKind == JsonValueKind.String)
+                sdk = value.GetString();
+        }
+        if (string.IsNullOrWhiteSpace(sdk)) return null;
+        string path = Path.GetFullPath(Path.Combine(sdk, "Core", "live2dcubismcore.min.js"), dataRoot);
+        if (!SafeAsset(path, 20 * 1024 * 1024)) return null;
+        return path;
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    {
+        return null;
+    }
+}
+app.MapGet("/api/live2d/core.js", () => SdkPath() is { } path
+    ? Results.File(path, "text/javascript; charset=utf-8") : Results.NotFound());
+app.MapGet("/api/live2d/model/{**resource}", (string? resource) =>
+{
+    if (string.IsNullOrEmpty(resource)) return Results.NotFound();
+    try
+    {
+        var persona = CurrentPersona();
+        string? path = ModelPath(persona);
+        if (path is null || !File.Exists(path)) return Results.NotFound();
+        string? file = Medoz.Studio.Live2D.Live2DAssets.Load(path).Resolve(resource);
+        if (file is null) return Results.NotFound();
+        string type = Path.GetExtension(file).ToLowerInvariant() switch
+        {
+            ".json" => "application/json", ".png" => "image/png", ".wav" => "audio/wav",
+            ".mp3" => "audio/mpeg", ".ogg" => "audio/ogg", _ => "application/octet-stream"
+        };
+        return Results.File(file, type);
+    }
+    catch (Exception e) when (e is PersonaLoadException or InvalidDataException or IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    {
+        return Results.NotFound();
+    }
+});
+app.MapMemoryEndpoints();
+var farm = new FarmGame();
+farm.MapFarm(app, broker, coordinator, settingsStore, audioDependencies);
 
 var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -189,6 +315,7 @@ async Task<object> BuildStatusAsync()
         unified = new
         {
             state = unified.State,
+            farm = unified.Farm,
             source = unified.Source,
             window = unified.Window,
             persona = unified.PersonaName,
@@ -301,7 +428,7 @@ app.MapPost("/api/live/stop", async () =>
     }
 });
 
-app.MapPost("/api/live/comment", (CommentRequest request) =>
+app.MapPost("/api/live/comment", (CommentRequest request, bool? farmOnly) =>
 {
     if (string.IsNullOrWhiteSpace(request?.Text))
     {
@@ -317,9 +444,9 @@ app.MapPost("/api/live/comment", (CommentRequest request) =>
     {
         string author = string.IsNullOrWhiteSpace(request.Author) ? "テスト" : request.Author;
         // 統合セッション実行中はそちらへ (配信セッションとは排他なので同時に両方は動かない)
-        if (unifiedHost.IsRunning)
+        if (farmOnly == true || unifiedHost.IsRunning)
         {
-            unifiedHost.InjectComment(author, request.Text);
+            unifiedHost.InjectComment(author, request.Text, farmOnly == true);
         }
         else
         {
@@ -379,14 +506,24 @@ app.MapPost("/api/commentary/stop", async () =>
 });
 
 // --- 統合セッション (コメント + 画面。音声は1経路) ---
-app.MapPost("/api/unified/start", (UnifiedStartRequest request) =>
+app.MapGet("/api/farm/ai", () =>
+{
+    var status = unifiedHost.Status();
+    return new { status.Farm, status.State, status.Source, errors = status.Stats?.LlmErrors.Values.Sum() ?? 0 };
+});
+
+app.MapPost("/api/unified/start", async (UnifiedStartRequest request, CancellationToken ct) =>
 {
     try
     {
+        bool localFarm = request?.Farm == true;
+        if (localFarm && !await FarmAiClient.ReadyAsync(ct))
+            return Results.BadRequest(new { error = "ローカル AI が未接続です。起動手順を確認してください。" });
         var status = unifiedHost.Start(request?.Source, request?.Target, request?.Window, request?.Game,
-                                       request?.Avatar ?? true);
+                                       request?.Avatar ?? true, localFarm ? farm.Snapshot : null);
         notifier?.PublishIfChanged();
         broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "info",
+            localFarm ? "牧場のローカル AI 実況を開始しました" :
             status.Window is null ? "統合セッションを開始しました (画面なし・コメントのみ)"
                                   : $"統合セッションを開始しました (画面: {status.Window})"));
         return Results.Json(new { state = status.State, source = status.Source, window = status.Window, startedAt = status.StartedAt }, jsonOptions);
@@ -398,11 +535,11 @@ app.MapPost("/api/unified/start", (UnifiedStartRequest request) =>
     }
 });
 
-app.MapPost("/api/unified/stop", async () =>
+app.MapPost("/api/unified/stop", async (bool? farmOnly) =>
 {
     try
     {
-        var status = await unifiedHost.StopAsync();
+        var status = await unifiedHost.StopAsync(farmOnly == true);
         notifier?.PublishIfChanged();
         broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "info", "統合セッションを停止しました"));
         return Results.Json(new { state = status.State }, jsonOptions);
@@ -418,12 +555,29 @@ app.MapPost("/api/unified/stop", async () =>
 string[] secretEnvNames =
 [
     "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "YOUTUBE_API_KEY",
-    "X_API_KEY", "X_API_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_SECRET",
+    "X_ACCESS_TOKEN",
 ];
+
+var settingsFields = typeof(StudioSettingsData).GetProperties()
+    .Where(field => field.CanWrite).ToDictionary(field => JsonNamingPolicy.CamelCase.ConvertName(field.Name));
 
 app.MapGet("/api/settings", () =>
 {
     var effective = liveHost.EffectiveSettings();
+    var saved = settingsStore.Current();
+    string Origin(string field)
+    {
+        if (settingsFields[field].GetValue(saved) is not null) return "studio.json";
+        var env = field switch
+        {
+            "speakerId" => "VOICEVOX_SPEAKER_ID", "personaDir" => "PERSONA_DIR",
+            "outputDevice" => "VOICEVOX_OUTPUT_DEVICE", "llmProvider" => "LLM_PROVIDER",
+            "llmModel" => effective.LlmProvider.ToUpperInvariant() + "_MODEL",
+            "captureIntervalSec" => "CAPTURE_INTERVAL_SEC", _ => null,
+        };
+        if (env is not null && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(env))) return env;
+        return field == "speakerId" ? "persona.json" : "既定値";
+    }
     var secrets = secretEnvNames.ToDictionary(
         name => name,
         name => Environment.GetEnvironmentVariable(name) is { Length: > 0 } ? "set" : "unset");
@@ -451,7 +605,33 @@ app.MapGet("/api/settings", () =>
             personaDir = effective.PersonaDir,
         },
         secrets,
+        origins = settingsFields.Keys.ToDictionary(name => name, Origin),
     }, jsonOptions);
+});
+
+app.MapDelete("/api/settings/{name}", (string name) =>
+{
+    if (!settingsFields.TryGetValue(name, out var field)) return Results.BadRequest();
+    try
+    {
+        settingsStore.Update(data => field.SetValue(data, null));
+        var effective = coordinator.ActiveRuntime is { } active
+            ? SettingsMerger.Merge(active.Config, settingsStore.Current()) : liveHost.EffectiveSettings();
+        var patch = name switch
+        {
+            "speakerId" => new ImmediatePatch { SpeakerId = effective.SpeakerId },
+            "paused" => new ImmediatePatch { Paused = effective.Paused },
+            "freetalkEnabled" => new ImmediatePatch { FreetalkEnabled = effective.FreetalkEnabled },
+            "freetalkAfterSec" => new ImmediatePatch { FreetalkAfterSec = effective.FreetalkAfterSec },
+            "commentBatchSec" => new ImmediatePatch { CommentBatchSec = effective.CommentBatchSec },
+            "captureIntervalSec" => new ImmediatePatch { CaptureIntervalSec = effective.CaptureIntervalSec },
+            _ => null,
+        };
+        if (patch is not null) { liveHost.ApplyImmediate(patch); unifiedHost.ApplyImmediate(patch); }
+        return Results.Ok(new { ok = true });
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+    { return Results.Problem("設定を保存できません。", statusCode: 503); }
 });
 
 app.MapPut("/api/settings", (SettingsPatch patch) =>
@@ -532,8 +712,28 @@ app.MapGet("/overlay", () =>
 app.MapGet("/api/overlay/config", () =>
 {
     // PuruPuru の OBS モード URL。control ページの「OBS用URL」と同じ形式にする
-    string avatarUrl = $"{launcher.PurupuruUrl}/?mode=obs&transparent=1";
-    return Results.Json(new { avatarUrl, overlayUrl = $"{listenUrl}/overlay" }, jsonOptions);
+    string? avatarUrl = avatarOrigin is null ? null : $"{launcher.PurupuruUrl}/?mode=obs&transparent=1";
+    bool sdkReady = SdkPath() is not null, modelReady = false, pngReady = false;
+    string? mode = null;
+    try
+    {
+        var persona = CurrentPersona();
+        mode = persona.Manifest.Avatar?.Type;
+        pngReady = SafeAsset(PngPath(persona, "base.png"), 32 * 1024 * 1024);
+        if (ModelPath(persona) is { } path && File.Exists(path))
+        {
+            Medoz.Studio.Live2D.Live2DAssets.Load(path);
+            modelReady = true;
+        }
+    }
+    catch (Exception e) when (e is PersonaLoadException or InvalidDataException or IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    { /* Missing optional assets must not interrupt the overlay. */ }
+    string? selected = mode switch
+    {
+        "none" => null, "live2d" when sdkReady && modelReady => "/avatar/live2d?obs=1",
+        "png" or "live2d" when pngReady => "/avatar/png?obs=1", _ => avatarUrl
+    };
+    return Results.Json(new { avatarUrl, selected, mode, sdkReady, modelReady, pngReady, overlayUrl = $"{listenUrl}/overlay" }, jsonOptions);
 });
 
 // --- SSE (直近200件リプレイ + 追記配信。?replay=0 でリプレイ無し) ---
@@ -546,20 +746,25 @@ app.MapGet("/api/events", async (HttpContext context) =>
     // 配信画面は過去ログを画面に出したくないので replay=0 で接続する
     bool replay = context.Request.Query["replay"] != "0";
 
-    if (!broker.CanSubscribe)
+    async Task Connected()
     {
-        context.Response.StatusCode = 503;
-        await context.Response.WriteAsJsonAsync(new { error = $"SSE の同時接続数が上限 ({EventBroker.MaxSubscribers}) です。" });
-        return;
+        await context.Response.WriteAsync(": connected\n\n", context.RequestAborted);
+        await context.Response.Body.FlushAsync(context.RequestAborted);
     }
-
     try
     {
-        await foreach (var sseEvent in broker.SubscribeAsync(context.RequestAborted, replay))
+        await foreach (var sseEvent in broker.SubscribeAsync(context.RequestAborted, replay, Connected))
         {
+            if (!replay && sseEvent.Name is not ("comments" or "subtitle" or "subtitle-end" or "reply" or "commentary" or "audio-level" or "farm"))
+                continue;
             await context.Response.WriteAsync(sseEvent.ToWireFormat(), context.RequestAborted);
             await context.Response.Body.FlushAsync(context.RequestAborted);
         }
+    }
+    catch (InvalidOperationException) when (!context.Response.HasStarted)
+    {
+        context.Response.StatusCode = 503;
+        await context.Response.WriteAsJsonAsync(new { error = "SSE の同時接続数が上限に達しています。" });
     }
     catch (OperationCanceledException)
     {
@@ -593,14 +798,12 @@ if (args.Contains("--open"))
 }
 
 // 終了時は配信セッション (配信メモ保存まで) とゲーム実況を止める
-app.Lifetime.ApplicationStopping.Register(() =>
+try { await app.RunAsync(); }
+finally
 {
-    liveHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
-    commentaryHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
-    unifiedHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
-});
-
-app.Run();
+    await Task.WhenAll(liveHost.DisposeAsync().AsTask(), commentaryHost.DisposeAsync().AsTask(),
+        unifiedHost.DisposeAsync().AsTask());
+}
 
 /// <summary>POST /api/live/start の body。</summary>
 public sealed record LiveStartRequest(string? Source, string? Target);
@@ -613,4 +816,5 @@ public sealed record CommentRequest(string? Author, string? Text);
 public sealed record CommentaryStartRequest(string? Window, string? Game);
 
 /// <summary>POST /api/unified/start の body。Window が空ならコメントのみ。Avatar=false で表情連携を無効化。</summary>
-public sealed record UnifiedStartRequest(string? Source, string? Target, string? Window, string? Game, bool? Avatar);
+public sealed record UnifiedStartRequest(string? Source, string? Target, string? Window, string? Game, bool? Avatar,
+                                         bool Farm = false);

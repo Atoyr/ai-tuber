@@ -29,6 +29,8 @@ public interface ICommentSource : IDisposable
 {
     /// <summary>バックグラウンドでコメント収集を開始する</summary>
     void Start(CancellationToken ct);
+    Task StartAsync(CancellationToken ct) { Start(ct); return Task.CompletedTask; }
+    ValueTask StopAsync() { Dispose(); return ValueTask.CompletedTask; }
 
     /// <summary>溜まっているコメントを最大 max 件取り出す</summary>
     IReadOnlyList<Comment> Drain(int max);

@@ -79,4 +79,14 @@ public class ModerationCheckTests
             Assert.DoesNotContain(text, result.Reason);
         }
     }
+    [Theory]
+    [InlineData("the bearer of good news", true)]
+    [InlineData("1個＠100円", true)]
+    [InlineData("1個＠100円 @name", false)]
+    [InlineData("死・ね", false)]
+    [InlineData("シネ！", false)]
+    [InlineData("シネマを見に行こう", true)]
+    [InlineData("https://example.invalid", false)]
+    public void RejectsUnsafeVariantsWithoutBlockingOrdinarySpeech(string text, bool allowed)
+        => Assert.Equal(allowed, _filter.Check(text, ModerationPurpose.LiveSpeech).Allowed);
 }

@@ -4,6 +4,9 @@ using Medoz.Voicevox;
 
 namespace Medoz.Live;
 
+/// <summary>テキストで状態を渡せるゲーム。画像取得や永続記憶を使わない。</summary>
+public sealed record GameSnapshot(long Revision, string Description, Func<string, bool>? AcceptCommentary = null);
+
 /// <summary>画面の取得元 (ゲームウィンドウのキャプチャ等)。Live は GameCommentary に依存しないためここで抽象化する。</summary>
 public interface IScreenSource
 {
@@ -27,6 +30,8 @@ public sealed record UnifiedSessionOptions
     public int SpeakerId { get; init; } = 3;
 
     /// <summary>感情タグ → VOICEVOX スタイル ID。キーが許可された感情の語彙になる。</summary>
+    public int? StyleSpeakerId { get; init; }
+    public IReadOnlyCollection<string>? AllowedEmotions { get; init; }
     public IReadOnlyDictionary<string, int> EmotionStyleIds { get; init; } = new Dictionary<string, int>();
 
     /// <summary>一時停止 (応答生成を止める。候補は期限内なら保持)。</summary>
@@ -89,7 +94,8 @@ public sealed class UnifiedSession : IAsyncDisposable
     private readonly Persona _livePersona;
     private readonly Persona? _screenPersona;
     private readonly ModerationFilter _filter;
-    private readonly SharedMemory _memory;
+    private readonly SharedMemory? _memory;
+    private readonly Func<GameSnapshot>? _game;
     private readonly string _memorySessionId = Guid.NewGuid().ToString("N");
     private readonly AvatarSync _avatar;
     private readonly UtteranceSpeaker _speaker;
@@ -121,11 +127,11 @@ public sealed class UnifiedSession : IAsyncDisposable
     /// <param name="screenPersona">画面実況用 (game_system.md)。screen を渡すなら必須。</param>
     /// <param name="contract">LLM プロバイダ契約。画像非対応なら画面実況を行わない。</param>
     public UnifiedSession(UnifiedSessionOptions options, ICommentSource source, IScreenSource? screen,
-                          Persona livePersona, Persona? screenPersona, ModerationFilter filter, SharedMemory memory,
+                          Persona livePersona, Persona? screenPersona, ModerationFilter filter, SharedMemory? memory,
                           ISynthesizer synthesizer, IAudioSink sink, AvatarSync avatar, LlmProviderContract contract,
                           int historyTurns = 12, int commentaryHistoryLimit = 4,
                           int replyMaxTokens = 200, int commentaryMaxTokens = 500,
-                          UnifiedSessionLimits? limits = null)
+                          UnifiedSessionLimits? limits = null, Func<GameSnapshot>? game = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _source = source ?? throw new ArgumentNullException(nameof(source));
@@ -137,7 +143,8 @@ public sealed class UnifiedSession : IAsyncDisposable
             throw new ArgumentNullException(nameof(screenPersona), "画面実況には game_system.md のペルソナが必要です");
         }
         _filter = filter ?? throw new ArgumentNullException(nameof(filter));
-        _memory = memory ?? throw new ArgumentNullException(nameof(memory));
+        _game = game;
+        _memory = game is null ? memory ?? throw new ArgumentNullException(nameof(memory)) : null;
         _avatar = avatar ?? throw new ArgumentNullException(nameof(avatar));
         _contract = contract ?? throw new ArgumentNullException(nameof(contract));
         _historyTurns = historyTurns;
@@ -210,7 +217,13 @@ public sealed class UnifiedSession : IAsyncDisposable
         }
         try
         {
-            _source.Start(ct);
+            await _source.StartAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            if (_source is ICommentSourceDiagnostics d) d.Notice -= OnSourceNotice;
+            SetState(SessionState.Stopped);
+            return;
         }
         catch
         {
@@ -232,12 +245,13 @@ public sealed class UnifiedSession : IAsyncDisposable
         using var inputCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task? captureTask = ScreenAvailable ? Task.Run(() => CaptureLoopAsync(selector, inputCts.Token)) : null;
         SetState(SessionState.Running);
-        if (MemoryContext.ViewerNotice(_memory) is { } memoryNotice)
+        if (_memory is not null && MemoryContext.ViewerNotice(_memory) is { } memoryNotice)
             Raise(new SessionNotice(DateTimeOffset.Now, "warn", memoryNotice));
 
         var history = new List<ChatMessage>();
         var screenHistory = new List<string>();
         var topicsLog = new List<string>();
+        long? lastGameRevision = null;
         Exception? fault = null;
         try
         {
@@ -252,7 +266,9 @@ public sealed class UnifiedSession : IAsyncDisposable
 
                 DateTimeOffset now = DateTimeOffset.Now;
                 bool screenUsable = snap.ScreenEnabled && ScreenAvailable && now >= _screenBackoffUntil;
-                TopicDecision decision = selector.Decide(now, snap.Paused, screenUsable);
+                var game = _game?.Invoke();
+                TopicDecision decision = selector.Decide(now, snap.Paused, screenUsable,
+                    game is not null && lastGameRevision != game.Revision);
                 ReportCounters(selector); // Decide also expires candidates, including when no turn is selected.
                 if (decision.Kind is TopicKind.None or TopicKind.Paused)
                 {
@@ -264,11 +280,13 @@ public sealed class UnifiedSession : IAsyncDisposable
                 TurnCompleted result = decision.Kind switch
                 {
                     TopicKind.Screen => await RunScreenTurnAsync(turnId, decision.Screen!, screenHistory, snap, ct),
-                    _ => await RunTalkTurnAsync(turnId, decision, history, screenHistory, snap, ct),
+                    _ => await RunTalkTurnAsync(turnId, decision, history, screenHistory, snap, game, ct),
                 };
+                if (decision.Kind == TopicKind.Game) lastGameRevision = game!.Revision;
                 if (!string.IsNullOrEmpty(result.SpokenText))
                 {
-                    if (!_memory.Store.Policy.ViewerMemoryEnabled && !result.UsesRecalledMemory) topicsLog.Add(result.SpokenText);
+                    if (_memory is not null && !_memory.Store.Policy.ViewerMemoryEnabled && !result.UsesRecalledMemory)
+                        topicsLog.Add(result.SpokenText);
                     selector.NoteActivity(DateTimeOffset.Now);
                 }
                 Raise(result);
@@ -295,7 +313,7 @@ public sealed class UnifiedSession : IAsyncDisposable
             {
                 d.Notice -= OnSourceNotice;
             }
-            await SaveStreamNoteAsync(topicsLog);
+            if (_memory is not null) await SaveStreamNoteAsync(topicsLog);
             SetState(fault is null ? SessionState.Stopped : SessionState.Faulted);
         }
         if (fault is not null)
@@ -308,14 +326,19 @@ public sealed class UnifiedSession : IAsyncDisposable
 
     private async Task<TurnCompleted> RunTalkTurnAsync(string turnId, TopicDecision decision, List<ChatMessage> history,
                                                        List<string> screenHistory, UnifiedSessionOptions snap,
-                                                       CancellationToken ct)
+                                                       GameSnapshot? game, CancellationToken ct)
     {
         string userMessage;
         if (decision.Kind == TopicKind.Comments)
         {
             var comments = decision.Comments.Select(c => c.Comment).ToArray();
-            Raise(new CommentsPicked(DateTimeOffset.Now, comments));
+            var visible = LiveMessages.ForDisplay(comments, _filter);
+            if (visible.Count > 0) Raise(new CommentsPicked(DateTimeOffset.Now, visible));
             userMessage = UnifiedMessages.BuildCommentTurn(comments, screenHistory);
+        }
+        else if (decision.Kind == TopicKind.Game)
+        {
+            userMessage = "今起きたことに、自分の言葉で生き生きと反応して。前のセリフは繰り返さないで。";
         }
         else
         {
@@ -323,29 +346,34 @@ public sealed class UnifiedSession : IAsyncDisposable
             userMessage = UnifiedMessages.BuildFreetalkTurn(screenHistory);
         }
 
-        history.Add(new ChatMessage("user", userMessage));
-        LiveMessages.TrimHistory(history, _historyTurns);
-        var request = MemoryContext.ForTurn(_memory, history,
-            decision.Kind == TopicKind.Comments ? decision.Comments.Select(c => c.Comment).ToArray() : []);
-        bool usesRecalledMemory = request[^1].Content != history[^1].Content;
+        if (game is not null) userMessage = $"【今回の確定したゲーム状況】{game.Description}\n{userMessage}";
+        IReadOnlyList<ChatMessage> messages = [.. history, new ChatMessage("user", userMessage)];
+        var request = _memory is null ? messages : MemoryContext.ForTurn(_memory, messages,
+            decision.Kind == TopicKind.Comments ? decision.Comments.Select(c => c.Comment).ToArray() : [],
+            message => Raise(new SessionNotice(DateTimeOffset.Now, "warn", message)));
+        bool usesRecalledMemory = request[^1].Content != userMessage;
 
         (string? text, TurnCompleted? failure) = await GenerateAsync(turnId, decision.Kind, ModerationPurpose.LiveSpeech,
             token => _livePersona.GenerateAsync(request, _replyMaxTokens, token), ct);
         if (text is null)
         {
-            history.RemoveAt(history.Count - 1); // 不許可・失敗のターンは履歴に残さない
             return failure!;
         }
 
+        if (decision.Kind == TopicKind.Game && game is not null)
+        {
+            if (_game!().Revision != game.Revision)
+                return new TurnCompleted(DateTimeOffset.Now, turnId, decision.Kind, "stale", null, "生成中にゲームが進行");
+            if (game.AcceptCommentary?.Invoke(text) == false)
+            {
+                const string reason = "ゲームの状態と一致しない実況を見送りました";
+                Raise(new ReplySkipped(DateTimeOffset.Now, reason));
+                return new TurnCompleted(DateTimeOffset.Now, turnId, decision.Kind, "rejected", null, reason);
+            }
+        }
         TurnCompleted done = (await SpeakAsync(turnId, decision.Kind, text, snap, ct)) with { UsesRecalledMemory = usesRecalledMemory };
-        if (string.IsNullOrEmpty(done.SpokenText) || usesRecalledMemory)
-        {
-            history.RemoveAt(history.Count - 1);
-        }
-        else
-        {
-            history.Add(new ChatMessage("assistant", done.SpokenText)); // 実際に再生した部分だけ
-        }
+        if (!string.IsNullOrEmpty(done.SpokenText) && !usesRecalledMemory)
+            LiveMessages.CommitTurn(history, userMessage, done.SpokenText, _historyTurns);
         if (!string.IsNullOrEmpty(done.SpokenText)) Raise(new ReplySpoken(DateTimeOffset.Now, done.SpokenText));
         return done;
     }
@@ -423,9 +451,9 @@ public sealed class UnifiedSession : IAsyncDisposable
     {
         using var speechCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         speechCts.CancelAfter(_limits.SpeechTimeout);
-        var styles = new EmotionStyleMap(snap.SpeakerId, snap.EmotionStyleIds);
+        var styles = new EmotionStyleMap(snap.SpeakerId, snap.StyleSpeakerId is int owner && owner != snap.SpeakerId ? null : snap.EmotionStyleIds);
         var anomalies = new List<string>();
-        var segments = UtteranceSpeaker.BuildSegments(approved, styles, snap.EmotionStyleIds.Keys.ToArray(), anomalies);
+        var segments = UtteranceSpeaker.BuildSegments(approved, styles, snap.AllowedEmotions ?? snap.EmotionStyleIds.Keys.ToArray(), anomalies);
         if (segments.Count > 0)
         {
             // Removing tags can join previously separated parts of a banned word or private value.
@@ -433,6 +461,8 @@ public sealed class UnifiedSession : IAsyncDisposable
             string finalText = string.Concat(segments.Select(s => s.Segment.Text));
             var purpose = kind == TopicKind.Screen ? ModerationPurpose.Commentary : ModerationPurpose.LiveSpeech;
             ModerationResult verdict = _filter.Check(finalText, purpose);
+            if (verdict.Allowed)
+                verdict = segments.Select(s => _filter.Check(s.Segment.Text, purpose)).FirstOrDefault(v => !v.Allowed) ?? verdict;
             if (!verdict.Allowed)
             {
                 Raise(new ReplySkipped(DateTimeOffset.Now, $"フィルタに掛かった{Label(kind)} ({verdict.Reason})"));
@@ -582,7 +612,7 @@ public sealed class UnifiedSession : IAsyncDisposable
             {
                 break;
             }
-            selector.AddComments(batch, now);
+            selector.AddComments(_game is null ? batch : LiveMessages.AllowedComments(batch, _filter), now);
         }
     }
 
@@ -627,14 +657,14 @@ public sealed class UnifiedSession : IAsyncDisposable
         using var cts = new CancellationTokenSource(_limits.SummaryTimeout);
         try
         {
-            string summary = await _livePersona.GenerateAsync(request, maxTokens: 150, cts.Token).WaitAsync(cts.Token);
+            string summary = await _livePersona.SummarizeAsync(request, maxTokens: 150, cts.Token).WaitAsync(cts.Token);
             ModerationResult verdict = _filter.Check(summary, ModerationPurpose.Summary);
             if (!verdict.Allowed)
             {
                 Raise(new ReplySkipped(DateTimeOffset.Now, $"配信メモを保存しませんでした ({verdict.Reason})"));
                 return;
             }
-            _memory.AddStreamCandidate(summary, _memorySessionId);
+            _memory!.AddStreamCandidate(summary, _memorySessionId);
             Raise(new StreamNoteSaved(DateTimeOffset.Now, summary));
         }
         catch (OperationCanceledException)
@@ -651,6 +681,7 @@ public sealed class UnifiedSession : IAsyncDisposable
     private static string Label(TopicKind kind) => kind switch
     {
         TopicKind.Screen => "画面実況",
+        TopicKind.Game => "ゲーム実況",
         TopicKind.FreeTalk => "フリートーク",
         _ => "応答",
     };
@@ -691,7 +722,7 @@ public sealed class UnifiedSession : IAsyncDisposable
         }
         finally
         {
-            _source.Dispose();
+            await _source.StopAsync();
         }
     }
 }

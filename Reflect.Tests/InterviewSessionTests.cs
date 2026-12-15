@@ -58,7 +58,7 @@ public class InterviewSessionTests : IDisposable
         var client = new FakeChatClient("質問1", "質問2");
         var session = CreateSession(client);
 
-        await session.StartAsync("人格", new MemoryData(), Now);
+        await session.StartAsync("## 性格の核\n人格", new MemoryData(), Now);
         string reply = await session.AskAsync("元気なキャラにしたい");
 
         Assert.Equal("質問2", reply);
@@ -73,7 +73,7 @@ public class InterviewSessionTests : IDisposable
     {
         var client = new FakeChatClient("質問1", Json("よく笑う"));
         var session = CreateSession(client);
-        await session.StartAsync("人格", new MemoryData(), Now);
+        await session.StartAsync("## 性格の核\n人格", new MemoryData(), Now);
 
         ReflectionResult? result = await session.SummarizeAsync();
 
@@ -87,7 +87,7 @@ public class InterviewSessionTests : IDisposable
     {
         var client = new FakeChatClient("質問1", "JSONじゃない", Json("2回目で成功"));
         var session = CreateSession(client);
-        await session.StartAsync("人格", new MemoryData(), Now);
+        await session.StartAsync("## 性格の核\n人格", new MemoryData(), Now);
 
         ReflectionResult? result = await session.SummarizeAsync();
 
@@ -103,7 +103,7 @@ public class InterviewSessionTests : IDisposable
     {
         var client = new FakeChatClient("質問1", Json("@メンションを多用する"), Json("安全な提案"));
         var session = CreateSession(client);
-        await session.StartAsync("人格", new MemoryData(), Now);
+        await session.StartAsync("## 性格の核\n人格", new MemoryData(), Now);
 
         ReflectionResult? result = await session.SummarizeAsync();
 
@@ -116,7 +116,7 @@ public class InterviewSessionTests : IDisposable
     {
         var client = new FakeChatClient("質問1", "ダメ1", "ダメ2", "ダメ3", Json("使われない"));
         var session = CreateSession(client);
-        await session.StartAsync("人格", new MemoryData(), Now);
+        await session.StartAsync("## 性格の核\n人格", new MemoryData(), Now);
 
         ReflectionResult? result = await session.SummarizeAsync();
 

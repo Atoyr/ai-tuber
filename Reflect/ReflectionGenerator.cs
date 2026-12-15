@@ -37,19 +37,25 @@ public class ReflectionGenerator
         for (int attempt = 0; attempt < _maxAttempts; attempt++)
         {
             var context = _memory.ForTopic(MemoryAudience.Reflect, _topic);
+            if (!context.HistoryAvailable || !context.RecallAvailable)
+            {
+                Console.Error.WriteLine("記憶を読み込めないため提案を中止しました。");
+                return null;
+            }
             MemoryData memory = context.History;
             var messages = new List<ChatMessage>
             {
-                new("user", ReflectionMessages.BuildContext(memory, _characterPrompt, now) + context.ReferencePrompt),
+                new("user", ReflectionMessages.BuildContext(memory, _characterPrompt, now, context.ReferencePrompt)),
             };
 
-            string raw = await _persona.GenerateAsync(messages, _maxTokens, ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(90));
+            string raw = await _persona.GenerateAsync(messages, _maxTokens, deadline.Token);
 
             ReflectionResult? result = ReflectionMessages.Parse(raw);
             if (result is null)
             {
-                string preview = raw.Length > 80 ? raw[..80] : raw;
-                Console.WriteLine($"[retry] JSONパース失敗: {preview}");
+                Console.WriteLine("[retry] JSONパース失敗");
                 continue;
             }
 
@@ -60,11 +66,11 @@ public class ReflectionGenerator
                 .FirstOrDefault(r => !r.Allowed)?.Reason;
             if (rejected is not null)
             {
-                Console.WriteLine($"[retry] 審査に通らない提案 ({rejected})");
+                Console.WriteLine("[retry] 出力審査で拒否");
                 continue;
             }
 
-            return result;
+            return new SoulDocument(_characterPrompt).Validate(result);
         }
         return null;
     }

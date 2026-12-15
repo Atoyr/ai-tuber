@@ -33,6 +33,25 @@ static int Run(string[] args)
         PrintUsage();
         return args.Length == 0 ? 1 : 0;
     }
+    var commands = new Dictionary<string, string[]>
+    {
+        ["--list"] = ["--dir"], ["--report"] = ["--out", "--force"], ["--check"] = [],
+        ["--compare"] = ["--targets", "--out"], ["--suggest-targets"] = [],
+        ["--purge"] = ["--dir", "--older-than-days", "--apply"],
+    };
+    var selected = args.Where(commands.ContainsKey).ToArray();
+    if (selected.Length != 1) throw new ArgumentException("操作を1つだけ指定してください。");
+    var seen = new HashSet<string>();
+    for (int i = 0; i < args.Length; i++)
+    {
+        string key = args[i];
+        if (!seen.Add(key) || (key != selected[0] && !commands[selected[0]].Contains(key)))
+            throw new ArgumentException("未知・重複または組み合わせ不可のオプションです。");
+        int n = key switch { "--compare" => 2, "--list" or "--purge" or "--apply" or "--force" => 0, _ => 1 };
+        for (int j = 0; j < n; j++)
+            if (++i >= args.Length || args[i].StartsWith("--") || string.IsNullOrWhiteSpace(args[i]))
+                throw new ArgumentException($"{key} の値が不足しています。");
+    }
     string? Option(string name)
     {
         int i = Array.IndexOf(args, name);
@@ -46,6 +65,7 @@ static int Run(string[] args)
         }
         var config = AppConfig.LoadFromEnvironment();
         var package = PersonaPackage.Load(config.PersonaDir);
+        Console.WriteLine($"人格 {package.Manifest.Slug} / 保存先 {config.DataDir}");
         return SessionRecordFile.SessionsDir(config.DataDir, package.Manifest.Slug);
     }
     int retention = int.TryParse(Environment.GetEnvironmentVariable("SESSION_RECORD_RETENTION_DAYS"), out int r) && r > 0 ? r : 30;
@@ -144,7 +164,9 @@ static int Run(string[] args)
 
     if (args.Contains("--purge"))
     {
-        int days = int.TryParse(Option("--older-than-days"), out int d) && d > 0 ? d : retention;
+        int days = retention;
+        if (Option("--older-than-days") is { } raw && (!int.TryParse(raw, out days) || days is < 1 or > 36500))
+            throw new ArgumentException("--older-than-days は 1〜36500 の整数を指定してください。");
         bool apply = args.Contains("--apply");
         string dir = SessionsDir();
         var targets = SessionRecordFile.Purge(dir, TimeSpan.FromDays(days), apply);

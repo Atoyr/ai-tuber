@@ -9,13 +9,14 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
     /// <inheritdoc />
     public event Action<LlmUsage>? UsageReported;
 
+    private static readonly HttpClient DefaultHttp = new();
     private readonly HttpClient _httpClient;
     private readonly string _apiKey;
     private string _model { get; set; }
     private readonly string _apiEndpoint = "https://api.anthropic.com/v1/messages";
 
     public ClaudeClient(string apiKey, string modelName = "claude-sonnet-4-6")
-        : this(apiKey, modelName, new HttpClient())
+        : this(apiKey, modelName, DefaultHttp)
     {
     }
 
@@ -29,8 +30,14 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
         _apiKey = apiKey;
         _model = modelName;
         _httpClient = httpClient;
-        _httpClient.DefaultRequestHeaders.Add("x-api-key", _apiKey);
-        _httpClient.DefaultRequestHeaders.Add("anthropic-version", "2023-06-01");
+    }
+
+    private HttpRequestMessage Request(HttpMethod method, string url, HttpContent? content = null)
+    {
+        var request = new HttpRequestMessage(method, url) { Content = content };
+        request.Headers.Add("x-api-key", _apiKey);
+        request.Headers.Add("anthropic-version", "2023-06-01");
+        return request;
     }
 
     public void SetModel(string model)
@@ -66,7 +73,8 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
         try
         {
             // Send request to Claude API
-            var response = await _httpClient.PostAsync(_apiEndpoint, content);
+            using var request = Request(HttpMethod.Post, _apiEndpoint, content);
+            using var response = await _httpClient.SendAsync(request);
             response.EnsureSuccessStatusCode();
 
             // Parse response
@@ -111,7 +119,7 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
         if (messages is null || messages.Count == 0)
             throw new ArgumentException("Messages cannot be null or empty", nameof(messages));
 
-        var messageObjects = messages.Select(m => (object)new { role = m.Role, content = m.Content }).ToArray();
+        var messageObjects = messages.Select(m => (object)new { role = m.ValidatedRole, content = m.Content }).ToArray();
         string jsonContent = BuildRequestJson(system, messageObjects, maxTokens, stream: false);
 
         return await SendAndParseTextAsync(jsonContent, LlmOperation.Chat, ct);
@@ -151,14 +159,11 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
         if (messages is null || messages.Count == 0)
             throw new ArgumentException("Messages cannot be null or empty", nameof(messages));
 
-        var messageObjects = messages.Select(m => (object)new { role = m.Role, content = m.Content }).ToArray();
+        var messageObjects = messages.Select(m => (object)new { role = m.ValidatedRole, content = m.Content }).ToArray();
         string jsonContent = BuildRequestJson(system, messageObjects, maxTokens, stream: true);
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, _apiEndpoint)
-        {
-            Content = new StringContent(jsonContent, Encoding.UTF8, "application/json")
-        };
-
+        using var request = Request(HttpMethod.Post, _apiEndpoint,
+            new StringContent(jsonContent, Encoding.UTF8, "application/json"));
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
@@ -263,7 +268,7 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
 
         public LlmUsage ToUsage(string model, bool completed)
             => new("claude", model, LlmOperation.Stream,
-                   LlmUsageNotifier.Sum(_input, _cacheCreation, _cacheRead), _output, _cacheRead, null, completed);
+                   LlmUsageNotifier.Sum(_input, _cacheCreation, _cacheRead), _output, _cacheRead, null, completed, _cacheCreation);
     }
 
     private static long? ReadLong(JsonElement obj, string name)
@@ -282,7 +287,7 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
             output = ReadLong(usage, "output_tokens");
         }
         LlmUsageNotifier.Raise(UsageReported, new LlmUsage("claude", _model, operation,
-            LlmUsageNotifier.Sum(input, cacheCreation, cacheRead), output, cacheRead));
+            LlmUsageNotifier.Sum(input, cacheCreation, cacheRead), output, cacheRead, CacheCreationTokens: cacheCreation));
     }
 
     private string BuildRequestJson(string system, object[] messages, int maxTokens, bool stream)
@@ -307,7 +312,8 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
 
         try
         {
-            var response = await _httpClient.PostAsync(_apiEndpoint, content, ct);
+            using var request = Request(HttpMethod.Post, _apiEndpoint, content);
+            using var response = await _httpClient.SendAsync(request, ct);
             response.EnsureSuccessStatusCode();
 
             var responseJson = await response.Content.ReadAsStringAsync(ct);
@@ -346,7 +352,8 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
         try
         {
             // Claude APIにリクエスト送信
-            var response = await _httpClient.GetAsync(_apiEndpoint);
+            using var request = Request(HttpMethod.Get, "https://api.anthropic.com/v1/models");
+            using var response = await _httpClient.SendAsync(request);
             response.EnsureSuccessStatusCode();
 
             // レスポンスの解析
@@ -354,11 +361,11 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
             using JsonDocument doc = JsonDocument.Parse(responseJson);
 
             var models = new List<string>();
-            var modelsArray = doc.RootElement.GetProperty("models");
+            var modelsArray = doc.RootElement.GetProperty("data");
 
             foreach (var model in modelsArray.EnumerateArray())
             {
-                if (model.TryGetProperty("name", out var nameProperty) && nameProperty.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(nameProperty.GetString()))
+                if (model.TryGetProperty("id", out var nameProperty) && nameProperty.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(nameProperty.GetString()))
                 {
                     models.Add(nameProperty.GetString()!);
                 }

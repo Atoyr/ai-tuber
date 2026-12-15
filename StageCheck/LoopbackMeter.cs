@@ -12,6 +12,8 @@ namespace Medoz.StageCheck;
 internal sealed class LoopbackMeter : IDisposable
 {
     private readonly WasapiLoopbackCapture _capture;
+    private readonly MMDevice _device;
+    private int _disposed;
     private readonly object _lock = new();
     private double _sumSquares;
     private long _count;
@@ -22,11 +24,16 @@ internal sealed class LoopbackMeter : IDisposable
     {
         using var enumerator = new MMDeviceEnumerator();
         var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
-        var device = devices.FirstOrDefault(d => d.FriendlyName.Contains(deviceFragment, StringComparison.OrdinalIgnoreCase))
-            ?? throw new InvalidOperationException(
-                $"'{deviceFragment}' を含む出力デバイスが見つかりません。\n利用可能: [{string.Join(", ", devices.Select(d => d.FriendlyName))}]");
-        DeviceName = device.FriendlyName;
-        _capture = new WasapiLoopbackCapture(device);
+        try
+        {
+            _device = devices.FirstOrDefault(d => d.FriendlyName.Contains(deviceFragment, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException(
+                    $"'{deviceFragment}' を含む出力デバイスが見つかりません。\n利用可能: [{string.Join(", ", devices.Select(d => d.FriendlyName))}]");
+            DeviceName = _device.FriendlyName;
+            _capture = new WasapiLoopbackCapture(_device);
+            devices.Remove(_device);
+        }
+        finally { foreach (var other in devices) other.Dispose(); }
         bool isFloat = _capture.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat ||
                        (_capture.WaveFormat is WaveFormatExtensible ext && ext.SubFormat == NAudio.Dmo.AudioMediaSubtypes.MEDIASUBTYPE_IEEE_FLOAT);
         int bits = _capture.WaveFormat.BitsPerSample;
@@ -58,7 +65,8 @@ internal sealed class LoopbackMeter : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { _capture.StopRecording(); } catch { }
-        _capture.Dispose();
+        try { _capture.Dispose(); } finally { _device.Dispose(); }
     }
 }

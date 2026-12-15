@@ -36,7 +36,7 @@ public sealed record LiveStatus(string State, string? Source, string? PersonaNam
 /// </summary>
 public sealed class LiveSessionHost : IAsyncDisposable
 {
-    /// <summary>停止 (配信メモ保存を含む) を待つ上限。超えたら資源を強制解放して Faulted にする。</summary>
+    /// <summary>停止 (配信メモ保存を含む) を待つ上限。超えたら Stopping を返し、終了後に資源を解放する。</summary>
     public static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(45);
 
     private readonly StudioSettingsStore _settings;
@@ -121,7 +121,8 @@ public sealed class LiveSessionHost : IAsyncDisposable
     {
         lock (_lock)
         {
-            string state = _session?.State.ToString() ?? (_faulted ? nameof(SessionState.Faulted) : nameof(SessionState.Stopped));
+            string state = _stopTask is not null ? nameof(SessionState.Stopping)
+                : _session?.State.ToString() ?? (_faulted ? nameof(SessionState.Faulted) : nameof(SessionState.Stopped));
             return new LiveStatus(state, _source, PersonaNameOrNull(), _startedAt,
                                   _session?.SpeechMode, _session?.DroppedComments ?? 0);
         }
@@ -239,6 +240,8 @@ public sealed class LiveSessionHost : IAsyncDisposable
                     FreetalkAfterSec = effective.FreetalkAfterSec,
                     FreetalkEnabled = effective.FreetalkEnabled,
                     SpeakerId = effective.SpeakerId,
+                    StyleSpeakerId = config.SpeakerId,
+                    AllowedEmotions = config.AllowedEmotions,
                     EmotionStyleIds = config.EmotionStyleIds,
                     Paused = effective.Paused,
                 };
@@ -249,6 +252,7 @@ public sealed class LiveSessionHost : IAsyncDisposable
                 _observation = StudioObservation.Create("live", runtime, effective, session.SpeechMode,
                     source.ToLowerInvariant(), Emit, "live_system.md");
                 session.EventRaised += Emit;
+                lease.Runtime = runtime;
                 _lease = lease;
 
                 var cts = new CancellationTokenSource();
@@ -312,7 +316,7 @@ public sealed class LiveSessionHost : IAsyncDisposable
 
     /// <summary>
     /// 配信セッションを停止する (配信メモ保存まで待つ)。停止処理中の二重 stop は同じ終了処理を待つ。
-    /// 停止が <see cref="StopTimeout"/> を超えたら資源を強制解放して Faulted にする (停止できないことを防ぐ)。
+    /// 停止が <see cref="StopTimeout"/> を超えたら Stopping を返し、終了後に資源を解放する。
     /// </summary>
     public Task<LiveStatus> StopAsync()
     {
@@ -330,34 +334,27 @@ public sealed class LiveSessionHost : IAsyncDisposable
             CancellationTokenSource cts = _cts!;
             Task? runTask = _runTask;
             // ロック外で実行する (キャンセルの継続がこのスレッドで走ってもロック順序が崩れないように)
-            _stopTask = Task.Run(() => StopCoreAsync(session, cts, runTask));
+            var cleanup = Task.Run(() => StopCoreAsync(session, cts, runTask));
+            _stopTask = StopResponse.WaitAsync(cleanup, _dependencies.StopResponseTimeout ?? StopTimeout, () =>
+            {
+                Emit(new SessionNotice(DateTimeOffset.Now, "error",
+                    "停止処理が続いています。終了まで再開できません。応答が戻らない場合は Studio を再起動してください。"));
+                return Status();
+            });
             return _stopTask;
         }
     }
 
     private async Task<LiveStatus> StopCoreAsync(LiveSession session, CancellationTokenSource cts, Task? runTask)
     {
-        bool timedOut = false;
         try
         {
-            cts.Cancel();
-            if (runTask is not null)
-            {
-                try
-                {
-                    await runTask.WaitAsync(StopTimeout); // 配信メモ保存 (Stopping → Stopped) まで待つ
-                }
-                catch (TimeoutException)
-                {
-                    timedOut = true;
-                    Emit(new SessionNotice(DateTimeOffset.Now, "error",
-                        $"停止が {StopTimeout.TotalSeconds:0} 秒を超えたため、資源を強制的に解放しました"));
-                }
-            }
+            try { cts.Cancel(); }
+            finally { if (runTask is not null) await runTask; }
         }
         finally
         {
-            bool faulted = timedOut || session.State == SessionState.Faulted;
+            bool faulted = session.State == SessionState.Faulted;
             session.EventRaised -= Emit;
             try
             {
@@ -367,16 +364,11 @@ public sealed class LiveSessionHost : IAsyncDisposable
             {
                 Emit(new SessionNotice(DateTimeOffset.Now, "error", $"コメントソースの破棄に失敗: {ex.Message}"));
             }
+            // Dispose can wait for a device. Status must remain available during cleanup.
+            try { (_audioSink as IDisposable)?.Dispose(); }
+            catch (Exception) { /* Release the lease even if device cleanup fails. */ }
             lock (_lock)
             {
-                try
-                {
-                    (_audioSink as IDisposable)?.Dispose(); // Studio が作った出力デバイスの後始末
-                }
-                catch (Exception)
-                {
-                    // 出力デバイスの破棄失敗でリース解放を止めない
-                }
                 _audioSink = null;
                 _session = null;
                 _manualSource = null;
@@ -385,15 +377,14 @@ public sealed class LiveSessionHost : IAsyncDisposable
                 _source = null;
                 _startedAt = null;
                 _faulted = faulted;
+                cts.Dispose();
+                _observation?.Dispose();
                 _lease?.Dispose();
                 _lease = null;
                 _stopTask = null;
             }
-            if (!timedOut)
-            {
-                cts.Dispose(); // 期限切れ時はループがまだトークンを参照しうるので破棄しない
-            }
-            _observation?.Dispose();
+            // StudioStateNotifier reads Status() in the callback. Notify after releasing the lease.
+            Notify(new SessionStateChanged(DateTimeOffset.Now, faulted ? SessionState.Faulted : SessionState.Stopped));
         }
         return Status();
     }
@@ -404,7 +395,7 @@ public sealed class LiveSessionHost : IAsyncDisposable
         ManualCommentSource? manual;
         lock (_lock)
         {
-            manual = _manualSource;
+            manual = _stopTask is null ? _manualSource : null;
         }
         if (manual is null)
         {
@@ -437,6 +428,15 @@ public sealed class LiveSessionHost : IAsyncDisposable
     private void Emit(LiveEvent evt)
     {
         _observation?.Observe(evt); // 例外を投げない
+        if (evt is SessionStateChanged { State: SessionState.Stopped or SessionState.Faulted })
+        {
+            lock (_lock) { if (_stopTask is not null) return; }
+        }
+        Notify(evt);
+    }
+
+    private void Notify(LiveEvent evt)
+    {
         try { _onLiveEvent(evt); }
         catch { /* UI の障害で資源の所有権や停止処理を壊さない。 */ }
     }
@@ -459,6 +459,6 @@ public sealed class LiveSessionHost : IAsyncDisposable
                 // 停止済みなら何もしない
             }
         }
-        _observation?.Dispose(); // 期限超過の強制停止でも記録ファイルを閉じる
+        lock (_lock) { if (_stopTask is null) _observation?.Dispose(); }
     }
 }

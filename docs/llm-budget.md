@@ -2,9 +2,11 @@
 
 更新日: 2026-12-08。第3段階「プロバイダ契約」の残り (料金換算・上限アラート)。
 
-**エンジンは価格を持たない。** プロバイダの単価・割引・通貨・契約条件は変わり、ここでは検証できないため、
+エンジンに固定単価はない。`data/low-cost-pricing.json` は専用スクリプト用の設定例で、実行前に対象モデルと価格を照合する。 プロバイダの単価・割引・通貨・契約条件は変わり、ここでは検証できないため、
 推定料金は運用者が設定した単価と、プロバイダが応答で報告したトークン数 (`LlmUsage`。推定しない) からだけ計算する。
 単価を設定しなければ従来どおりトークン数だけを表示する。
+
+Claude のキャッシュ作成分は読み込みと分けて `cacheCreationPerMTok` で計算する。作成分があり単価不明なら既知の料金を下限として表示する。予算超過は通知だけで生成を止めない。
 
 ## 設定 (環境変数。すべて任意)
 
@@ -22,7 +24,7 @@
 {
   "currency": "USD",
   "rates": [
-    { "provider": "claude", "model": "claude-sonnet-4-6", "inputPerMTok": 0, "outputPerMTok": 0, "cachedInputPerMTok": 0 },
+    { "provider": "claude", "model": "claude-sonnet-4-6", "inputPerMTok": 0, "outputPerMTok": 0, "cachedInputPerMTok": 0, "cacheCreationPerMTok": 0 },
     { "provider": "gemini", "model": "gemini-2.5-*",       "inputPerMTok": 0, "outputPerMTok": 0 }
   ]
 }

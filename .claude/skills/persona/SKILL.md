@@ -19,7 +19,7 @@ Claude Code を壁打ち相手(インタビュアー)にして、キャラクタ
    PERSONA_DIR 未設定でもそちらを対象にする(ただしどちらを対象にしたか必ず宣言する)
 3. 対象ディレクトリの `persona.json`(name / slug)と `soul.md` を読む。schema v1 では soul.md がないときのみ旧 character.md を警告して参照し、両方あるときは soul.md のみを使う。両方なければ不足を伝える。旧形式からの移行は docs/persona-architecture.md の手順で内容をレビューし、無断でコピー・削除しない
 4. あれば追加コンテキストとして読む:
-   - `data/<slug>/memory.json` の stream_notes(直近5件。話題の種にする)
+   - 当該人格で用途が許可された承認済みの配信メモのみを参照する。旧 JSON と保留候補は使わない。
    - `data/<slug>/persona-proposals/` の未反映提案(重複提案を避ける)
 
 ## 使い方(引数)

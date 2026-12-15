@@ -22,6 +22,8 @@ public sealed class LiveSessionOptions
     public int SpeakerId { get; set; } = 3;
 
     /// <summary>感情タグ → VOICEVOX スタイルID のマッピング。</summary>
+    public int? StyleSpeakerId { get; init; }
+    public IReadOnlyCollection<string>? AllowedEmotions { get; init; }
     public IReadOnlyDictionary<string, int> EmotionStyleIds { get; set; } = new Dictionary<string, int>();
 
     /// <summary>
@@ -46,6 +48,8 @@ public sealed class LiveSessionOptions
         FreetalkAfterSec = FreetalkAfterSec,
         FreetalkEnabled = FreetalkEnabled,
         SpeakerId = SpeakerId,
+        StyleSpeakerId = StyleSpeakerId,
+        AllowedEmotions = AllowedEmotions,
         EmotionStyleIds = EmotionStyleIds,
         Paused = Paused,
         CommentMaxAgeSec = CommentMaxAgeSec,

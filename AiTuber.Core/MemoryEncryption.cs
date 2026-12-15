@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
@@ -147,16 +149,50 @@ public static class MemoryKeyFile
                 Convert.ToBase64String(data), DateTimeOffset.UtcNow);
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            using var stream = new FileStream(path, options);
+            using var stream = OperatingSystem.IsWindows() && !protect
+                ? CreatePrivateRecovery(path) : new FileStream(path, options);
             stream.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(envelope, Json)));
             stream.Flush(flushToDisk: true);
         }
         finally { CryptographicOperations.ZeroMemory(raw); }
     }
 
+    [SupportedOSPlatform("windows")]
+    private static FileStream CreatePrivateRecovery(string path)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new MemoryKeyException("Unable to determine recovery key owner.");
+        var acl = new FileSecurity();
+        acl.SetOwner(user);
+        acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        acl.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow));
+        // Set permissions at creation, before writing even the first byte.
+        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None,
+            4096, FileOptions.None, acl);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void VerifyPrivateRecovery(string path)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var acl = new FileInfo(path).GetAccessControl();
+        var allowed = new HashSet<SecurityIdentifier>
+        {
+            identity.User ?? throw new MemoryKeyException("Unable to determine recovery key owner."),
+            new(WellKnownSidType.LocalSystemSid, null),
+            new(WellKnownSidType.BuiltinAdministratorsSid, null),
+        };
+        if (!acl.AreAccessRulesProtected || acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner ||
+            !allowed.Contains(owner) || acl.GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .OfType<FileSystemAccessRule>().Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                    !allowed.Contains((SecurityIdentifier)rule.IdentityReference)))
+            throw new MemoryKeyException("The recovery file must have a private Windows ACL.");
+    }
+
     private static byte[] RequirePrivate(string path, byte[] data)
     {
-        if (!OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows()) VerifyPrivateRecovery(path);
+        else
         {
             var mode = File.GetUnixFileMode(path);
             if ((mode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite)) != 0)

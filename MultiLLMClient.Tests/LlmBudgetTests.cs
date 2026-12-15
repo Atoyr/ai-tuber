@@ -182,4 +182,17 @@ public sealed class LlmBudgetTests
         }
         finally { File.Delete(path); }
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CacheCreationIsPricedSeparatelyOrMarkedAsLowerBound(bool priced)
+    {
+        var settings = new LlmBudgetSettings { Rates = [new("claude", "m", 2m, 10m, 1m, priced ? 3m : null)] };
+        var reporter = new FakeReporter();
+        using var meter = LlmUsageMeter.Attach(reporter, settings);
+        reporter.Raise(new LlmUsage("claude", "m", LlmOperation.Chat, 1_000_000, 0, 200_000, CacheCreationTokens: 300_000));
+        Assert.Equal(priced ? 2.1m : 1.2m, meter.Snapshot().Cost!.EstimatedCost);
+        Assert.Equal(!priced, meter.Snapshot().Cost!.LowerBound);
+    }
 }

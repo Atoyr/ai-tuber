@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ぽとふの牧場 ｜ 秋の収穫祭</title>
+  <link rel="stylesheet" href="farm.css">
+  <script defer src="farm.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>ぽとふの牧場<span>秋の収穫祭</span></h1>
+      <button id="voice" aria-pressed="false">定型実況をオン</button>
+      <button id="reset">やり直す</button>
+    </header>
+    <section id="world" aria-label="かぼちゃ畑">
+      <div id="score"><i class="pumpkin"></i><span id="count">0 / 12</span></div>
+      <div id="season">☀　秋の収穫祭</div>
+      <i class="hen"></i><i class="hen"></i><i class="hen"></i>
+      <div id="tiles"></div>
+      <div id="farmer"><i></i></div>
+      <div id="message" role="status">かぼちゃを 12 個収穫しよう！</div>
+      <div id="kitchen" hidden>
+        <h2>どっちを作る？</h2>
+        <button id="soup">スープ</button><button id="pudding">プリン</button>
+      </div>
+    </section>
+    <footer>
+      <b id="status" role="status">実況オフ</b>
+      <span>畑をクリック、または矢印キーで選んでスペースで収穫</span>
+    </footer>
+    <section id="conversation" aria-label="AI 実況と雑談">
+      <div class="controls">
+        <button id="ai" aria-pressed="false" disabled>AI 実況を開始</button>
+        <select id="source" aria-label="視聴者コメントの取得元">
+          <option value="manual">手動コメント</option>
+          <option value="twitch">Twitch</option>
+          <option value="youtube">YouTube</option>
+        </select>
+        <input id="target" aria-label="配信先" hidden>
+        <span id="ai-status" role="status">接続確認中</span>
+      </div>
+      <form id="chat" hidden>
+        <input id="author" aria-label="名前" placeholder="視聴者名" maxlength="30">
+        <input id="text" aria-label="コメント" placeholder="ぽとふに話しかけよう" maxlength="180" required autocomplete="off">
+        <button>送信</button>
+      </form>
+      <div id="dialogue" aria-live="polite" hidden></div>
+    </section>
+  </main>
+</body>
+</html>

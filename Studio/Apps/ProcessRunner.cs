@@ -7,12 +7,13 @@ namespace Medoz.Studio.Apps;
 /// </summary>
 public sealed class ProcessRunner : IProcessRunner
 {
+    private static readonly HttpClient DefaultClient = new() { Timeout = TimeSpan.FromSeconds(2) };
     private readonly HttpClient _http;
 
     public ProcessRunner(HttpClient? http = null)
     {
         // 死活確認は短めのタイムアウトで (未起動なら即失敗にしたい)
-        _http = http ?? new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        _http = http ?? DefaultClient;
     }
 
     public int Start(string exePath)
@@ -23,7 +24,7 @@ public sealed class ProcessRunner : IProcessRunner
             UseShellExecute = true,                 // exe を通常起動 (作業ディレクトリはそのまま)
             WorkingDirectory = Path.GetDirectoryName(exePath) ?? Environment.CurrentDirectory,
         };
-        var process = Process.Start(psi)
+        using var process = Process.Start(psi)
             ?? throw new InvalidOperationException($"プロセスの起動に失敗しました: {exePath}");
         return process.Id;
     }
@@ -63,7 +64,9 @@ public sealed class ProcessRunner : IProcessRunner
         }
         try
         {
-            return Process.GetProcessesByName(processName).Length > 0;
+            var processes = Process.GetProcessesByName(processName);
+            try { return processes.Length > 0; }
+            finally { foreach (var process in processes) process.Dispose(); }
         }
         catch
         {

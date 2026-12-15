@@ -5,7 +5,12 @@ using Microsoft.Data.Sqlite;
 if (args[0] == "append")
 {
     var memory = new SharedMemory(args[1], 10000, "test");
-    for (int i = 0; i < int.Parse(args[3]); i++) memory.AddTweet($"writer-{args[2]}-{i}");
+    Console.WriteLine("ready");
+    while (Console.ReadLine() is { } tweet)
+    {
+        memory.AddTweet(tweet);
+        Console.WriteLine("committed");
+    }
 }
 else if (args[0] == "crash")
 {

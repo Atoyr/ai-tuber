@@ -30,11 +30,16 @@ public class BlogGenerator
     }
 
     /// <summary>検証を通った記事、または全試行が失敗した場合は null</summary>
-    public async Task<BlogPost?> GenerateAsync(DateTimeOffset now, CancellationToken ct = default)
+    public async Task<BlogPost?> GenerateAsync(DateTimeOffset now, CancellationToken ct = default, bool preview = false)
     {
         for (int attempt = 0; attempt < _maxAttempts; attempt++)
         {
-            var context = _memory.ForTopic(MemoryAudience.Blog, _topic);
+            var context = _memory.ForTopic(MemoryAudience.Blog, _topic, readOnly: preview);
+            if (!context.HistoryAvailable || !context.RecallAvailable)
+            {
+                Console.Error.WriteLine("履歴または記憶の取得に失敗したため生成を中止しました。");
+                return null;
+            }
             MemoryData memory = context.History;
             var messages = new List<ChatMessage>
             {
@@ -42,18 +47,19 @@ public class BlogGenerator
             };
 
             // 本文800字 + frontmatter 分の余裕を見て多めに確保する
-            string raw = await _persona.GenerateAsync(messages, maxTokens: 2000, ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(90));
+            string raw = await _persona.GenerateAsync(messages, maxTokens: 2000, deadline.Token);
 
             BlogDraft? draft = BlogMessages.ParseDraft(raw);
             if (draft is null)
             {
-                string preview = raw.Length > 80 ? raw[..80] : raw;
-                Console.WriteLine($"[retry] JSONパース失敗: {preview}");
+                Console.WriteLine("[retry] JSONパース失敗");
                 continue;
             }
             if (BlogMessages.CountLength(draft.Title) > TitleMaxLength)
             {
-                Console.WriteLine($"[retry] タイトル{TitleMaxLength}字超過: {draft.Title}");
+                Console.WriteLine($"[retry] タイトル{TitleMaxLength}字超過");
                 continue;
             }
             int bodyLength = BlogMessages.CountLength(draft.Body);
@@ -63,12 +69,16 @@ public class BlogGenerator
                 continue;
             }
             string description = draft.Description is { Length: > 0 } d ? d : draft.Title;
-            ModerationResult verdict = new[] { draft.Title, description, draft.Body }
+            string slug = BlogMessages.IsValidSlug(draft.Slug)
+                ? draft.Slug!
+                : BlogMessages.FallbackSlug(now);
+
+            ModerationResult verdict = new[] { draft.Title, description, draft.Body, slug }.Concat(draft.Tags)
                 .Select(part => _filter.Check(part, ModerationPurpose.Blog))
                 .FirstOrDefault(r => !r.Allowed) ?? ModerationResult.Pass;
             if (!verdict.Allowed)
             {
-                Console.WriteLine($"[retry] フィルタに掛かった ({verdict.Reason}): {draft.Title}");
+                Console.WriteLine("[retry] 出力審査で拒否");
                 continue;
             }
             if (memory.RecentPosts.Any(p => p.Title == draft.Title))
@@ -76,10 +86,6 @@ public class BlogGenerator
                 Console.WriteLine("[retry] タイトルが直近記事と重複");
                 continue;
             }
-
-            string slug = BlogMessages.IsValidSlug(draft.Slug)
-                ? draft.Slug!
-                : BlogMessages.FallbackSlug(now);
 
             return new BlogPost(
                 Title: draft.Title,

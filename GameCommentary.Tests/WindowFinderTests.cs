@@ -20,18 +20,16 @@ public class WindowFinderTests
     }
 
     [Fact]
-    public void IndexOfMatch_ReturnsFirstMatch_WhenSeveralContainFragment()
+    public void AmbiguousWindowsAreRejectedAndExactTitleTakesPriority()
     {
-        // "Claude" と "AITuber Studio - Google Chrome" 両方が "C" を含む → 先頭を採る
-        Assert.Equal(0, WindowFinder.IndexOfMatch(Titles, "C"));
+        Assert.Throws<InvalidOperationException>(() => WindowFinder.IndexOfMatch(Titles, "C"));
+        Assert.Throws<InvalidOperationException>(() => WindowFinder.IndexOfMatch(["Game", "game"], "Game"));
+        Assert.Equal(1, WindowFinder.IndexOfMatch(["My Game", "Game"], "game"));
     }
 
     [Fact]
-    public void IndexOfMatch_IsCaseSensitive()
-    {
-        // 従来 (WindowCapture) が StringComparison.Ordinal だったので挙動を変えない
-        Assert.Equal(-1, WindowFinder.IndexOfMatch(Titles, "voicevox"));
-    }
+    public void UniqueTitleIsCaseInsensitive()
+        => Assert.Equal(3, WindowFinder.IndexOfMatch(Titles, "voicevox"));
 
     [Fact]
     public void IndexOfMatch_ReturnsMinusOne_WhenNoMatch()

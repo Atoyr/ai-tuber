@@ -26,7 +26,7 @@
 ### 実況1回あたりのコンテキスト構成(今回の設計)
 
 ```
-system: character.md(人格・口調・感情タグ規約)
+system: soul.md(人格・口調) + モード指示(感情タグ規約)
         + game_system.md(実況ルール: 長さ・構成・繰り返し回避)
         + knowledge/<name>.md(ゲーム知識。任意。--game / GAME_KNOWLEDGE で選択)
 user:   直近の実況 最大4件(繰り返し回避の文脈)+ 実況依頼

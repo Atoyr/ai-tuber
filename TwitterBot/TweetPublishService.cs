@@ -6,7 +6,7 @@ namespace Medoz.TwitterBot;
 /// 1回分の「生成 → 審査 → 公開 → 結果記録」(design.md「投稿、障害、運用」)。
 /// - 本番時は公開ログに未解決 (成否不明) の操作があれば生成もせずに中止する (重複投稿を防ぐ・LLM 呼び出しを節約)
 /// - 公開は <see cref="PublishCoordinator"/> 経由で操作 ID と成功/失敗/成否不明を記録する
-/// - 確定成功 (と従来どおり dry-run) のときだけ memory.json の直近ツイートに記録する
+/// - 公開確定後だけ SQLite に履歴を反映する。dry-run では送信先を呼ばない。
 /// </summary>
 public sealed class TweetPublishService
 {
@@ -34,21 +34,20 @@ public sealed class TweetPublishService
         var coordinator = new PublishCoordinator(_log, Kind);
         if (!_dryRun && _log.Unresolved(Kind).Count > 0)
         {
-            // 生成前に止める (メッセージは coordinator と同じ文面を使う)
-            return await coordinator.PublishAsync("", dryRun: false, _ => Task.CompletedTask, ct);
+            return PublishCoordinator.Blocked();
         }
 
-        string? text = await _generator.GenerateAsync(now, ct);
+        string? text = await _generator.GenerateAsync(now, ct, preview: _dryRun);
         if (text is null)
         {
             return null;
         }
 
-        PublishOutcome outcome = await coordinator.PublishAsync(text, _dryRun, c => _poster.PostAsync(text, c), ct);
-        if (outcome.Status is PublishStatus.Succeeded or PublishStatus.DryRun)
+        if (_dryRun)
         {
-            _memory.AddTweet(text);
+            await (_poster as DryRunTweetPoster ?? new DryRunTweetPoster()).PostAsync(text, ct);
+            return PublishCoordinator.Preview();
         }
-        return outcome;
+        return await coordinator.PublishWithIdAsync(text, false, c => _poster.PostWithIdAsync(text, c), ct, _memory, text);
     }
 }

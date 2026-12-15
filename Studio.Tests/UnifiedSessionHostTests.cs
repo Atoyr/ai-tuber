@@ -4,6 +4,7 @@ using Medoz.GameCommentary;
 using Medoz.Live;
 using Medoz.MultiLLMClient;
 using Medoz.Studio.LiveHosting;
+using Medoz.Studio.Commentary;
 using Medoz.Studio.Sessions;
 using Medoz.Studio.Settings;
 using Medoz.Studio.Unified;
@@ -42,11 +43,14 @@ public sealed class UnifiedSessionHostTests : IDisposable
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
     private SessionDependencies Dependencies(Chat? chat = null, Func<IWindowCapture>? capture = null, Sink? sink = null,
-        Func<ISynthesizer>? synthesizer = null, IAvatarAdapter? avatar = null)
+        Func<ISynthesizer>? synthesizer = null, IAvatarAdapter? avatar = null, TimeSpan? timeout = null)
         => new()
         {
+            StopResponseTimeout = timeout,
             LoadConfig = () => _config,
             CreateChatClient = (_, _) => chat ?? new Chat(),
+            CreateFarmClient = () => chat ?? new Chat(),
+            CreateFarmSynthesizer = _ => new Synth(),
             CreateSynthesizer = _ => synthesizer?.Invoke() ?? new Synth(),
             CreateAudioSink = _ => sink ?? new Sink(),
             CreateCommentSource = (_, _, _) => new EmptySource(),
@@ -78,6 +82,66 @@ public sealed class UnifiedSessionHostTests : IDisposable
         Assert.Equal("Stopped", unified.Status().State);
         live.Start("manual", null); // 解放されたので他のセッションが使える
         await live.StopAsync();
+    }
+
+    [Fact]
+    public async Task FarmDiscardsStaleGameTurnsAndUsesOnlyCurrentConversation()
+    {
+        var client = new FarmChat();
+        var events = new ConcurrentQueue<LiveEvent>();
+        var sink = new Sink();
+        int revision = 1;
+        await using var host = new UnifiedSessionHost(_settings, events.Enqueue, _coordinator, Dependencies(client, sink:sink));
+        GameSnapshot Current() => new(revision, $"収穫数{revision}個");
+        host.Start("manual", null, null, null, false, Current);
+        await WaitFor(() => client.Requests.Count == 1);
+        revision = 2;
+        host.InjectComment("test", "http://example.invalid", farmOnly:true);
+        host.InjectComment("みかん", "プリンは好き？", farmOnly:true);
+        client.Release.TrySetResult();
+        await WaitFor(() => events.OfType<ReplySpoken>().Count() == 2);
+        Assert.True(host.Status().Farm);
+        await host.StopAsync(farmOnly:true);
+
+        Assert.Equal(0, client.ImageCalls);
+        var requests = client.Requests.ToArray();
+        Assert.Equal(3, requests.Length);
+        Assert.Contains("収穫数1個", requests[0].Single().Content);
+        Assert.Contains("プリンは好き？", requests[1].Single().Content);
+        Assert.Contains("収穫数2個", requests[1].Single().Content);
+        Assert.Contains("プリンは好き？", requests[2].First().Content);
+        Assert.Contains(events.OfType<TurnCompleted>(), t => t.Status == "stale");
+        Assert.Single(events.OfType<CommentsPicked>());
+        Assert.Equal(1, sink.MaxConcurrent);
+        Assert.False(host.Status().Farm);
+        Assert.Null(_coordinator.CurrentOwner);
+    }
+
+    private sealed class FarmChat : Chat
+    {
+        public ConcurrentQueue<ChatMessage[]> Requests { get; } = new();
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override async Task<string> GenerateAsync(string system, IReadOnlyList<ChatMessage> messages,
+            int maxTokens = 300, CancellationToken ct = default)
+        {
+            Requests.Enqueue(messages.ToArray());
+            await Release.Task.WaitAsync(ct);
+            return "[joy]楽しみだね。";
+        }
+    }
+
+    [Fact]
+    public async Task FarmControlsCannotAffectRegularSession()
+    {
+        await using var host = new UnifiedSessionHost(_settings, _ => { }, _coordinator, Dependencies());
+        Assert.Throws<LiveSessionHostException>(() => host.Start("manual", null, "window", null, false,
+            () => new GameSnapshot(1, "test")));
+        host.Start("manual", null, null, null, false);
+        await WaitFor(() => host.Status().State == "Running");
+        Assert.Throws<LiveSessionHostException>(() => host.InjectComment("a", "b", farmOnly:true));
+        await Assert.ThrowsAsync<LiveSessionHostException>(() => host.StopAsync(farmOnly:true));
+        Assert.Equal("Running", host.Status().State);
+        await host.StopAsync();
     }
 
     [Fact]
@@ -230,11 +294,96 @@ public sealed class UnifiedSessionHostTests : IDisposable
         public void Dispose() { }
     }
 
+    [Fact]
+    public async Task TimeoutRetainsPlaybackAndLeaseUntilWorkerExits()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sink = new Sink { Block = release.Task };
+        await using var unified = new UnifiedSessionHost(_settings, _ => { }, _coordinator,
+            Dependencies(sink: sink, timeout: TimeSpan.FromMilliseconds(50)));
+        await using var live = new LiveSessionHost(_settings, _ => { }, _coordinator, Dependencies());
+        unified.Start("manual", null, null, null, false);
+        try
+        {
+            unified.InjectComment("viewer", "こんにちは");
+            await WaitFor(() => sink.MaxConcurrent > 0);
+            Assert.Equal("Stopping", (await unified.StopAsync()).State);
+            Assert.Equal(0, sink.DisposeCount);
+            Assert.Equal(409, Assert.Throws<LiveSessionHostException>(() => live.Start("manual", null)).StatusCode);
+        }
+        finally { release.TrySetResult(); }
+        await WaitFor(() => unified.Status().State != "Stopping");
+        Assert.Equal(1, sink.DisposeCount);
+        live.Start("manual", null);
+        await live.StopAsync();
+    }
+
+    [Fact]
+    public async Task LiveTimeoutRetainsAudioSinkUntilPlaybackExits()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sink = new Sink { Block = release.Task };
+        await using var live = new LiveSessionHost(_settings, _ => { }, _coordinator,
+            Dependencies(sink: sink, timeout: TimeSpan.FromMilliseconds(50)));
+        live.Start("manual", null);
+        try
+        {
+            live.InjectComment("viewer", "こんにちは");
+            await WaitFor(() => sink.MaxConcurrent > 0);
+            Assert.Equal("Stopping", (await live.StopAsync()).State);
+            Assert.Equal("Stopping", live.Status().State);
+            Assert.Throws<LiveSessionHostException>(() => live.InjectComment("viewer", "too late"));
+            Assert.Equal(0, sink.DisposeCount);
+            Assert.Throws<LiveSessionHostException>(() => _coordinator.Acquire("commentary"));
+        }
+        finally { release.TrySetResult(); }
+        await WaitFor(() => _coordinator.CurrentOwner is null);
+        Assert.Equal(1, sink.DisposeCount);
+    }
+
+    [Fact]
+    public async Task CommentaryTimeoutRetainsCaptureUntilCaptureExits()
+    {
+        using var release = new ManualResetEventSlim();
+        var capture = new BlockingCapture(release);
+        var states = new ConcurrentQueue<(string State, string? Owner)>();
+        await using var game = new CommentarySessionHost(_settings, evt =>
+        {
+            if (evt is CommentaryStateChanged change) states.Enqueue((change.State, _coordinator.CurrentOwner));
+        }, _coordinator, new SessionDependencies
+        {
+            StopResponseTimeout = TimeSpan.FromMilliseconds(50),
+            LoadConfig = () => _config,
+            CreateCapture = (_, _) => capture,
+            CreateChatClient = (_, _) => new Chat(),
+            CreateSpeaker = (_, _, _) => new SilentSpeaker(),
+        });
+        game.Start("fake");
+        try
+        {
+            await WaitFor(() => Volatile.Read(ref capture.Calls) > 0);
+            Assert.Equal("Stopping", (await game.StopAsync()).State);
+            Assert.Equal(0, capture.Disposals);
+            Assert.Throws<LiveSessionHostException>(() => _coordinator.Acquire("live"));
+        }
+        finally { release.Set(); }
+        await WaitFor(() => _coordinator.CurrentOwner is null);
+        await WaitFor(() => states.Any(s => s.State == "Stopped"));
+        Assert.Null(states.Last().Owner);
+        Assert.Equal(1, capture.Disposals);
+    }
+
+    private sealed class SilentSpeaker : ISpeaker
+    {
+        public Task SpeakAsync(string text, CancellationToken ct = default) => Task.CompletedTask;
+    }
+
     private sealed class Sink : IAudioSink, IDisposable
     {
         private int _active;
         private int _max;
         public int DisposeCount;
+        public Task? Block { get; init; }
         public TimeSpan Delay { get; init; }
         public int MaxConcurrent => Volatile.Read(ref _max);
 
@@ -242,7 +391,7 @@ public sealed class UnifiedSessionHostTests : IDisposable
         {
             int active = Interlocked.Increment(ref _active);
             if (active > Volatile.Read(ref _max)) { Volatile.Write(ref _max, active); }
-            try { if (Delay > TimeSpan.Zero) { await Task.Delay(Delay, ct); } }
+            try { if (Block is not null) await Block; if (Delay > TimeSpan.Zero) { await Task.Delay(Delay, ct); } }
             finally { Interlocked.Decrement(ref _active); }
         }
 
@@ -315,8 +464,11 @@ public sealed class UnifiedSessionHostTests : IDisposable
             return Task.FromResult("画面が動いたね。");
         }
 
-        public IAsyncEnumerable<string> GenerateStreamAsync(string system, IReadOnlyList<ChatMessage> messages,
-            int maxTokens = 300, CancellationToken ct = default) => throw new NotSupportedException();
+        public async IAsyncEnumerable<string> GenerateStreamAsync(string system, IReadOnlyList<ChatMessage> messages,
+            int maxTokens = 300, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            yield return await GenerateAsync(system, messages, maxTokens, ct);
+        }
         public void SetModel(string model) { }
         public Task<string> GenerateTextAsync(string systemPrompt, string userPrompt) => throw new NotSupportedException();
         public Task<IEnumerable<string>> GetModelsAsync() => throw new NotSupportedException();

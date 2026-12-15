@@ -3,83 +3,55 @@ using System.Text;
 
 namespace Medoz.Voicevox;
 
-/// <summary>
-/// ストリーミングで届くトークン列を「文」単位に確定させる純粋な変換 (Phase H)。
-/// 句点・感嘆符・疑問符 (全角/半角) を文の区切りとし、区切りが現れた時点でその文を確定して yield する。
-/// ストリームが終わったら、末尾の未確定分 (区切り記号で終わらなかった残り) をフラッシュする。
-/// これにより「確定した文から順次合成」して発話遅延を減らせる。
-/// </summary>
+/// <summary>同期・逐次入力で同じ境界を使う。連続する文末記号と閉じ括弧は前の文に含める。</summary>
 public static class SentenceSplitter
 {
-    /// <summary>文末とみなす区切り文字 (全角/半角の句点・感嘆符・疑問符・改行)。</summary>
-    private static readonly char[] Terminators = { '。', '!', '?', '!', '?', '\n' };
-
-    /// <summary>
-    /// トークン列を文単位に確定して流す。空文字・空白のみの文は捨てる。
-    /// 末尾の未確定分は最後にフラッシュする。
-    /// </summary>
-    public static async IAsyncEnumerable<string> SplitAsync(
-        IAsyncEnumerable<string> tokens,
-        [EnumeratorCancellation] CancellationToken ct = default)
+    private sealed class Buffer
     {
-        var buffer = new StringBuilder();
-        await foreach (string token in tokens.WithCancellation(ct))
+        private readonly StringBuilder _text = new();
+        private bool _ended;
+        public IEnumerable<string> Push(string token)
         {
-            if (string.IsNullOrEmpty(token))
-            {
-                continue;
-            }
             foreach (char c in token)
             {
-                buffer.Append(c);
-                if (Array.IndexOf(Terminators, c) >= 0)
+                bool end = "。！？!?".Contains(c);
+                bool closing = "」』）】”".Contains(c);
+                if (c is '\r' or '\n' || (_ended && !end && !closing))
                 {
-                    string sentence = buffer.ToString().Trim();
-                    buffer.Clear();
-                    if (sentence.Length > 0)
-                    {
-                        yield return sentence;
-                    }
+                    if (Flush() is { } sentence) yield return sentence;
                 }
+                if (c is '\r' or '\n') continue;
+                _text.Append(c);
+                _ended |= end;
             }
         }
 
-        string tail = buffer.ToString().Trim();
-        if (tail.Length > 0)
+        public string? Flush()
         {
-            yield return tail;
+            string text = _text.ToString().Trim();
+            _text.Clear();
+            _ended = false;
+            return text.Any(c => !char.IsWhiteSpace(c) && !"。！？!?」』）】”".Contains(c)) ? text : null;
         }
     }
 
-    /// <summary>
-    /// 同期版 (テスト・非ストリーミング用途)。1本の文字列を文単位に分割する。
-    /// </summary>
+    public static async IAsyncEnumerable<string> SplitAsync(
+        IAsyncEnumerable<string> tokens, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        var buffer = new Buffer();
+        await foreach (string token in tokens.WithCancellation(ct))
+        {
+            if (string.IsNullOrEmpty(token)) continue;
+            foreach (string sentence in buffer.Push(token)) yield return sentence;
+        }
+        if (buffer.Flush() is { } tail) yield return tail;
+    }
+
     public static IReadOnlyList<string> Split(string text)
     {
-        var result = new List<string>();
-        if (string.IsNullOrEmpty(text))
-        {
-            return result;
-        }
-        var buffer = new StringBuilder();
-        foreach (char c in text)
-        {
-            buffer.Append(c);
-            if (Array.IndexOf(Terminators, c) >= 0)
-            {
-                string sentence = buffer.ToString().Trim();
-                buffer.Clear();
-                if (sentence.Length > 0)
-                {
-                    result.Add(sentence);
-                }
-            }
-        }
-        string tail = buffer.ToString().Trim();
-        if (tail.Length > 0)
-        {
-            result.Add(tail);
-        }
+        var buffer = new Buffer();
+        var result = buffer.Push(text ?? "").ToList();
+        if (buffer.Flush() is { } tail) result.Add(tail);
         return result;
     }
 }

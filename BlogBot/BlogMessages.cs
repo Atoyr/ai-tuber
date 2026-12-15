@@ -80,7 +80,7 @@ public static partial class BlogMessages
             return null;
         }
 
-        string cleaned = raw.Replace("```json", "").Replace("```", "").Trim();
+        string cleaned = ModelJson.Unwrap(raw);
 
         try
         {

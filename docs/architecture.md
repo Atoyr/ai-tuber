@@ -3,7 +3,7 @@
 ## 背景
 
 Python版(`reference/python_v2/`)で全機能のプロトタイプが動作確認済み。
-これを C#/.NET 8 のソリューションとして再構築する。既存の `MultiLLMClient` と `X` ライブラリを活かす。
+これを C#/.NET 10 のソリューションとして再構築する。既存の `MultiLLMClient` と `X` ライブラリを活かす。
 
 ## 全体アーキテクチャ
 
@@ -19,7 +19,7 @@ Python版(`reference/python_v2/`)で全機能のプロトタイプが動作確�
 └─────┬─────────┘  └──────┬──────┘  └──────▲───────┘
       │    Voicevox + NAudio│               │
       └──────────┬──────────┘               │
-                 │   data/&lt;slug&gt;/memory.json│
+                 │   data/&lt;slug&gt;/memory.sqlite3│
                  └──── 配信メモを書く/読む ───┘
 ```
 
@@ -28,7 +28,7 @@ Python版(`reference/python_v2/`)で全機能のプロトタイプが動作確�
 | Python v2 | C# | 実現方法 |
 |---|---|---|
 | `core/persona.py` | `AiTuber.Core/Persona.cs` | soul.md + モード別mdを結合してsystemプロンプト化 |
-| `core/memory.py` | `AiTuber.Core/SharedMemory.cs` | `System.Text.Json`。`data/memory.json` |
+| `core/memory.py` | `AiTuber.Core/SharedMemory.cs` | SQLite。旧 JSON は移行元 |
 | `config.py` の BANNED_WORDS | `AiTuber.Core/ModerationFilter.cs` | 全モード共通 |
 | anthropic SDK | 既存 `MultiLLMClient.ClaudeClient` を拡張 | 履歴・Vision・streaming 対応 |
 | VOICEVOX requests | `Voicevox/VoicevoxClient.cs` | `/audio_query` → `/synthesis` を HttpClient で |
@@ -68,7 +68,7 @@ streaming は Anthropic の SSE (`"stream": true`) を `IAsyncEnumerable<string>
 | COMMENT_BATCH_SEC | 4 | コメントをまとめて拾う間隔(秒) |
 | FREETALK_AFTER_SEC | 45 | この秒数コメントが無ければ自動フリートーク |
 | コメント選択 | 最大5件取り出しClaudeに渡す | live_system.md 側で1つ選んで返答させる |
-| 配信終了時 | 発話ログ末尾50件を要約 | memory.json の stream_notes に保存(最大10件) |
+| 配信終了時 | 発話ログ末尾50件を要約 | SQLite に保留候補として保存 |
 | TWEET_MIN/MAX_INTERVAL_MIN | 180〜360 | ランダム投稿間隔(分) |
 | TWEET_ACTIVE_HOURS | 9〜24時 | 投稿してよい時間帯 |
 | ツイート形式 | `{"tweet": "...", "kind": "daily\|announce\|thanks\|question"}` | JSONのみ出力させパース |
@@ -161,4 +161,4 @@ TwitterBot は配信PCとは別のラズパイ / 軽量 Linux VM で常時稼働
 systemd timer(`OnUnitInactiveSec=180min` + `RandomizedDelaySec=180min` = 前回実行から180〜360分後)で
 ランダム間隔を実現し、アプリは `--scheduled`(時間帯チェック付き1回実行)で起動する。
 発行は `linux-arm64` self-contained 単一ファイル、ホストの TZ は Asia/Tokyo 必須。
-memory.json の配信PCとの同期を含む詳細は @docs/twitterbot-linux-deployment.md。
+稼働中の DB と旧 JSON を端末間で同期しない。配布手順は @docs/twitterbot-linux-deployment.md。
