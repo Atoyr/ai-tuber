@@ -128,19 +128,41 @@ public sealed class MemorySnapshotTests : IDisposable
     [Fact]
     public async Task OnlineSnapshotsAreConsistentWhileIndependentConnectionsAppend()
     {
-        var store = Store(); store.Initialize();
-        var snapshots = new System.Collections.Concurrent.ConcurrentQueue<MemorySnapshot>();
-        await Task.WhenAll(
-            Task.Run(() => { var memory = new SharedMemory(Path.Combine(_dir, "source", "memory.json"), 10000, "test"); for (int i = 0; i < 40; i++) memory.AddTweet($"writer-a-{i}"); }),
-            Task.Run(() => { var memory = new SharedMemory(Path.Combine(_dir, "source", "memory.json"), 10000, "test"); for (int i = 0; i < 40; i++) memory.AddTweet($"writer-b-{i}"); }),
-            Task.Run(() => { for (int i = 0; i < 3; i++) snapshots.Enqueue(Store().CreateSnapshot()); }));
-        Assert.Equal(80, store.LoadLegacy().RecentTweets.Count);
-        int n = 0;
-        foreach (var snapshot in snapshots)
+        var store = Store();
+        store.Initialize();
+        string source = Path.Combine(_dir, "source", "memory.json");
+        var writerA = new SharedMemory(source, 10000, "test");
+        var writerB = new SharedMemory(source, 10000, "test");
+        var snapshots = new List<(int Committed, MemorySnapshot Snapshot)>();
+        // Bound contention to one round so a writer cannot reacquire the lock for all 40 writes.
+        for (int i = 0; i < 40; i++)
         {
-            string path = Path.Combine(_dir, "restore-" + n++, "memory.json");
+            int round = i;
+            var a = Task.Run(() => writerA.AddTweet($"writer-a-{round}"));
+            var b = Task.Run(() => writerB.AddTweet($"writer-b-{round}"));
+            if (round is 10 or 20 or 30)
+            {
+                var backup = Task.Run(() => Store().CreateSnapshot());
+                await Task.WhenAll(a, b, backup);
+                snapshots.Add((round * 2, await backup));
+            }
+            else
+            {
+                await Task.WhenAll(a, b);
+            }
+        }
+
+        var history = store.LoadLegacy().RecentTweets;
+        Assert.Equal(80, history.Count);
+        Assert.Equal(3, snapshots.Count);
+        foreach (var (committed, snapshot) in snapshots)
+        {
+            string path = Path.Combine(_dir, "restore-" + committed, "memory.json");
             SqliteMemoryStore.RestoreSnapshot(Manifest(store, snapshot), path, "test");
             var rows = new SqliteMemoryStore(path, "test").ReviewList();
+            // A snapshot includes all earlier rounds and zero, one or both writes from this round.
+            Assert.InRange(rows.Count, committed, committed + 2);
+            Assert.Equal(history.TakeLast(rows.Count), rows.Select(r => r.Summary));
             Assert.All(rows, r => Assert.Equal(MemoryStatus.Pending, r.Status));
             Assert.Equal(rows.Count, rows.Select(r => r.Id).Distinct().Count());
         }

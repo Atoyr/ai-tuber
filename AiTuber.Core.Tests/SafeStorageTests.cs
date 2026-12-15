@@ -27,15 +27,15 @@ public class SafeStorageTests : IDisposable
     {
         // 別プロセス相当: インスタンスを分け、ロックファイル (OS のファイル共有制御) だけで直列化されること
         const int writers = 4, perWriter = 20;
-        var tasks = Enumerable.Range(0, writers).Select(w => Task.Run(() =>
+        var instances = Enumerable.Range(0, writers)
+            .Select(_ => new SharedMemory(_memoryPath, recentTweetsKeep: 1000)).ToArray();
+        // 各回で全員を競合させる。遅いディスクでも、同じ書き手が次の回のロックを先取りし続けないようにする。
+        for (int i = 0; i < perWriter; i++)
         {
-            var memory = new SharedMemory(_memoryPath, recentTweetsKeep: 1000);
-            for (int i = 0; i < perWriter; i++)
-            {
-                memory.AddTweet($"w{w}-{i}");
-            }
-        })).ToArray();
-        await Task.WhenAll(tasks);
+            int round = i;
+            await Task.WhenAll(instances.Select((memory, w) =>
+                Task.Run(() => memory.AddTweet($"w{w}-{round}"))));
+        }
 
         var data = new SharedMemory(_memoryPath).Load();
         Assert.Equal(writers * perWriter, data.RecentTweets.Count);
