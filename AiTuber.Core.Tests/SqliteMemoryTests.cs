@@ -354,15 +354,34 @@ public sealed class SqliteMemoryTests : IDisposable
     public async Task IndependentProcessesMigrateOnceAndPreserveEveryConcurrentAppend()
     {
         File.WriteAllText(LegacyPath, "{\"recent_tweets\":[\"seed\"]}");
-        var processes = Enumerable.Range(0, 4).Select(i => StartProbe("append", LegacyPath, i.ToString(), "20")).ToArray();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var processes = new List<Process>();
         try
         {
+            for (int i = 0; i < 4; i++) processes.Add(StartProbe("append", LegacyPath));
+            var errors = processes.ToDictionary(p => p, p => p.StandardError.ReadToEndAsync());
+            Task AwaitAllWriters(string expected) => Task.WhenAll(processes.Select(async p =>
+            {
+                string? reply = await p.StandardOutput.ReadLineAsync(deadline.Token);
+                if (reply is null)
+                    throw new Xunit.Sdk.XunitException($"Writer {p.Id} exited before '{expected}': {await errors[p].WaitAsync(deadline.Token)}");
+                Assert.Equal(expected, reply);
+            }));
+
+            // Race the initial migration, then limit each writer to one append per round.
+            // A fast process must not take the lock for a second round while a peer still waits.
+            await AwaitAllWriters("ready");
+            for (int round = 0; round < 20; round++)
+            {
+                for (int i = 0; i < processes.Count; i++)
+                    processes[i].StandardInput.WriteLine($"writer-{i}-{round}");
+                await AwaitAllWriters("committed");
+            }
+            foreach (var p in processes) p.StandardInput.Close();
             await Task.WhenAll(processes.Select(async p =>
             {
-                Task<string> stderrTask = p.StandardError.ReadToEndAsync();
-                await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40));
-                string stderr = await stderrTask;
-                Assert.True(p.ExitCode == 0, stderr);
+                await p.WaitForExitAsync(deadline.Token);
+                Assert.True(p.ExitCode == 0, await errors[p].WaitAsync(deadline.Token));
             }));
             var data = Store().LoadLegacy();
             Assert.Equal(81, data.RecentTweets.Count);
@@ -370,7 +389,14 @@ public sealed class SqliteMemoryTests : IDisposable
             Assert.Single(Directory.GetFiles(_dir, "*.migration-*.bak"));
             Assert.Equal("{\"recent_tweets\":[\"seed\"]}", File.ReadAllText(LegacyPath));
         }
-        finally { foreach (var p in processes) { if (!p.HasExited) p.Kill(true); p.Dispose(); } }
+        finally
+        {
+            foreach (var p in processes)
+            {
+                if (!p.HasExited) p.Kill(true);
+                p.Dispose();
+            }
+        }
     }
 
     [Fact]
@@ -396,7 +422,11 @@ public sealed class SqliteMemoryTests : IDisposable
         string config = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
         string project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../.."));
         string dll = Path.Combine(project, "MemoryProbe", "bin", config, "net10.0", "MemoryProbe.dll");
-        var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+        var start = new ProcessStartInfo("dotnet")
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+            RedirectStandardError = true, RedirectStandardOutput = true
+        };
         start.ArgumentList.Add(dll);
         foreach (string arg in args) start.ArgumentList.Add(arg);
         return Process.Start(start)!;
