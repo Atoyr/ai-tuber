@@ -1,0 +1,73 @@
+// Build MemoryTool first. Local temporary fixtures only; never accesses real memories or services.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
+const root = path.resolve(__dirname, "..");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aituber-memory-cli-"));
+const source = path.join(dir, "source", "memory.json");
+fs.mkdirSync(path.dirname(source));
+const json = '{"recent_tweets":["nebula launch","telescope milestone"]}';
+fs.writeFileSync(source, json);
+const tool = path.join(root, "MemoryTool/bin/Debug/net10.0/MemoryTool.dll");
+function run(args, expected = 0) {
+  const result = spawnSync("dotnet", [tool, ...args], { windowsHide:true, encoding:"utf8", cwd:dir,
+    env:{...process.env, MEMORY_SNAPSHOT_INTERVAL_HOURS:"0", MEMORY_RETENTION_DAYS:"90", MEMORY_BACKUP_RETENTION_DAYS:"7", VIEWER_MEMORY_ENABLED:"0"} });
+  assert.equal(result.status, expected, `${args[0]}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+const common = ["--memory", source, "--persona", "test"];
+const snapshot = JSON.parse(run(["backup", ...common]));
+const manifest = path.join(dir, "source/memory.sqlite3.snapshots", snapshot.Id + ".snapshot.json");
+assert.equal(JSON.parse(run(["list", ...common])).length, 1);
+assert.equal(JSON.parse(run(["status", ...common])).LegacySourcePreserved, true);
+assert.equal(fs.readFileSync(source, "utf8"), json);
+const results = ["backup, list, status and exact legacy-source preservation passed"];
+const target = path.join(dir, "recovered/memory.json");
+run(["restore", "--snapshot", manifest, "--destination", target, "--persona", "test"]);
+const recovered = target.replace(/\.json$/, ".sqlite3");
+assert.ok(fs.existsSync(recovered));
+const hash = file => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const before = hash(recovered);
+run(["restore", "--snapshot", manifest, "--destination", target, "--persona", "test"], 2);
+assert.equal(hash(recovered), before);
+results.push("restore succeeded into a new directory and rejected an existing target without changing it");
+const foreign = path.join(dir, "foreign/memory.json");
+run(["restore", "--snapshot", manifest, "--destination", foreign, "--persona", "other"], 2);
+assert.ok(!fs.existsSync(path.dirname(foreign)));
+results.push("foreign-persona restore rejected before creating a target");
+fs.appendFileSync(path.join(path.dirname(manifest), snapshot.Id + ".sqlite3"), "synthetic damage");
+const damaged = path.join(dir, "damaged/memory.json");
+run(["restore", "--snapshot", manifest, "--destination", damaged, "--persona", "test"], 2);
+assert.ok(!fs.existsSync(path.dirname(damaged)));
+results.push("modified-snapshot hash rejected before creating a target");
+// Stopped-state retention: preview is read-only, --apply scrubs only an existing DB, missing DB is never created.
+const absent = path.join(dir, "absent/memory.json");
+const missing = JSON.parse(run(["retention", "--apply", "--memory", absent, "--persona", "test"]));
+assert.equal(missing.DatabaseExists, false);
+assert.equal(missing.Expired, null);
+assert.ok(!fs.existsSync(path.dirname(absent)));
+const db = source.replace(/\.json$/, ".sqlite3");
+{ const { DatabaseSync } = require("node:sqlite"); const h = new DatabaseSync(db);
+  h.exec("UPDATE memories SET expires=1 WHERE sequence=(SELECT min(sequence) FROM memories)"); h.close(); }
+const dbBefore = hash(db);
+const preview = JSON.parse(run(["retention", ...common]));
+assert.deepEqual([preview.Mode, preview.DatabaseExists, preview.WouldExpire, preview.Expired], ["preview", true, 1, null]);
+assert.equal(hash(db), dbBefore);
+const applied = JSON.parse(run(["retention", "--apply", ...common]));
+assert.deepEqual([applied.Mode, applied.Expired], ["apply", 1]);
+assert.equal(JSON.parse(run(["retention", ...common])).WouldExpire, 0);
+assert.equal(fs.readFileSync(source, "utf8"), json);
+assert.ok(!JSON.stringify(applied).includes(dir));
+run(["retention", "--apply", "--apply", ...common], 2);
+run(["retention", "--memory", source, "--persona", "other"], 2);
+run(["backup", "--apply", ...common], 2);
+results.push("retention: missing DB not created, preview read-only, --apply scrubs once, legacy source and foreign persona protected");
+run(["backup", "--unknown", "test"], 2);
+run(["--help"]);
+results.push("invalid options return exit 2 and help returns exit 0");
+const report = { passed:results.length, results, artifacts:dir, physicalChecks:false };
+fs.writeFileSync(path.join(dir, "report.json"), JSON.stringify(report, null, 2));
+console.log(JSON.stringify(report, null, 2));

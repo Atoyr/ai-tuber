@@ -15,7 +15,7 @@ Claude(または Gemini / OpenAI)を頭脳とする AITuber を動かすため�
 コメント / ゲーム画面
         │
         ▼
-   Claude(人格 = $PERSONA_DIR/character.md)
+   Claude(人格 = $PERSONA_DIR/soul.md)
         │  ← 応答テキスト(+ 感情タグ [fun] など)
         ▼
    VOICEVOX(音声合成 / http://127.0.0.1:50021)
@@ -44,6 +44,8 @@ Claude(または Gemini / OpenAI)を頭脳とする AITuber を動かすため�
 | ゲーム実況 | `GameCommentary` | ウィンドウキャプチャ → Vision 実況 | 実装済み |
 | 手動投稿 | `PostX` | コンソール入力を X に投稿 | 実装済み |
 | 初期セットアップ | `Setup` | 環境変数を GUI で設定(WPF) | 実装済み |
+| 配信の評価 | `Evaluate` | 記録から観測値・評価記録の下書き・比較を作る([evaluation.md](evaluation.md)) | 実装済み(実配信での利用は未実施) |
+| 記憶の保守 | `MemoryTool` | 現行 SQLite の検証済みスナップショット・一覧・状態・新規ディレクトリへの隔離復旧 ([memory-operations.md](memory-operations.md)) | ローカル実装/検証済み(本番復旧訓練は未実施) |
 
 ---
 
@@ -96,7 +98,7 @@ dotnet run --project Setup
 - LLM / VOICEVOX / X の 3 タブがあり、タブごとに「保存しない(スキップ)」を選べます。
 - 音声出力デバイスは利用可能なデバイス一覧から選択できます。
 - 保存すると **ユーザー環境変数**(`EnvironmentVariableTarget.User`)に書き込まれます。すでに開いている PowerShell / CMD セッションには反映されないため、**新しいターミナルを開き直してから**各モードを起動してください。
-- X 認証情報を保存すると、環境変数(`X_API_*` / `X_CONSUMER_*` 両系統)に加えて `PostX/.env` も更新されます。
+- Setup は X の変更されたユーザー環境変数だけを保存します。既存の `PostX/.env` は変更しません。
 
 ---
 
@@ -138,13 +140,10 @@ dotnet run --project Setup
 
 | 環境変数 | 既定値 | 必須/任意 | 意味 |
 |---|---|---|---|
-| `TWEET_DRY_RUN` | `1`(dry-run) | 任意 | `1` または未設定なら dry-run(投稿しない)。`0` で実投稿 |
-| `X_API_KEY` | (空) | 実投稿時必須 | X API キー(Consumer Key) |
-| `X_API_SECRET` | (空) | 実投稿時必須 | X API シークレット(Consumer Secret) |
-| `X_ACCESS_TOKEN` | (空) | 実投稿時必須 | X アクセストークン |
-| `X_ACCESS_SECRET` | (空) | 任意 | X アクセスシークレット(TwitterBot の X クライアントでは RefreshToken 相当として渡される) |
+| `TWEET_DRY_RUN` | `1` | 任意 | 未設定・空・`1` はプレビュー、`0` は本番、それ以外は起動エラー |
+| `X_ACCESS_TOKEN` | (空) | 実投稿時必須 | 投稿権限のある OAuth 2.0 ユーザートークン。期限前に手動更新 |
 
-> **注意(名前の違い)**: `TwitterBot` は `X_API_KEY` / `X_API_SECRET` / `X_ACCESS_TOKEN` / `X_ACCESS_SECRET` を使います。一方 `PostX` は `.env` の `X_CONSUMER_KEY` / `X_CONSUMER_SECRET` / `X_ACCESS_TOKEN` / `X_ACCESS_TOKEN_SECRET` を使います。名前が異なる点に注意してください。Setup を使うと両系統に書き込まれるので混乱を避けられます。
+PostX は `TWEET_DRY_RUN` の未設定・空・`1` でプレビューします。`0` の場合だけ対話認可用の `X_CLIENT_ID` と `X_CLIENT_SECRET` が必要です。作業ディレクトリとデータルートを TwitterBot と揃えます。
 
 ### 3.5 その他
 
@@ -153,7 +152,9 @@ dotnet run --project Setup
 | `WINDOW_TITLE_FRAGMENT` | (空) | 任意 | ゲーム実況の対象ウィンドウタイトル(部分一致) |
 | `GAME_KNOWLEDGE` | (空) | 任意 | ゲーム実況に使う知識名。ペルソナの `knowledge/<名前>.md` をシステムプロンプトに結合 |
 | `COMMENTARY_MAX_TOKENS` | `500` | 任意 | 実況 1 回の生成 maxTokens(小さすぎると実況が途切れる) |
-| `CHARACTER_NAME` | persona.json の `name` | 任意 | コンソールログに表示するキャラ名の上書き(人格そのものではない。人格は `$PERSONA_DIR/character.md`) |
+| `SESSION_RECORD` | `0` | 任意 | `1` で Live / Studio の配信を評価用に `data/<slug>/sessions/` へ記録(視聴者の名前・本文は記録しない。[evaluation.md](evaluation.md)) |
+| `SESSION_RECORD_RETENTION_DAYS` | `30` | 任意 | 評価用記録の保持日数(`Evaluate -- --purge --apply` で削除。自動削除はしない) |
+| `CHARACTER_NAME` | persona.json の `name` | 任意 | コンソールログに表示するキャラ名の上書き(人格そのものではない。人格は `$PERSONA_DIR/soul.md`) |
 
 ### 3.6 設定例(PowerShell)
 
@@ -249,7 +250,7 @@ dotnet run --project Live -- --console --no-stream
 - 45 秒(`FreetalkAfterSec`)コメントが無ければ自動でフリートークします。
 - 既定ではストリーミング(トークンを文単位に分割し、確定した文から順に合成・再生する 2 キュー TTS)で発話します。文ごとに感情タグを解釈しスタイルを切り替えます。
 - 禁止ワードに触れた応答は破棄し、そのターンの会話履歴も破棄して次へ進みます(`[skip]` とログ表示)。
-- **終了**: `Ctrl+C` を押すと即座には止まらず、ループを抜けてからその配信の発話ログ末尾 50 件を要約し、`data/memory.json` の配信メモに保存します(`配信メモ保存: ...` と表示)。
+- `Ctrl+C` で停止時に要約対象の発話があれば、直近最大50件から配信メモの候補を作ります。Studio の記憶画面で内容と用途を確認してください。
 
 コンソールモードでは、入力したテキストは著者名「テスト太郎」のコメントとして扱われます。
 
@@ -275,24 +276,16 @@ dotnet run --project TwitterBot -- --provider gemini
 
 **dry-run と本番化**
 
-- 既定は **dry-run**(`TWEET_DRY_RUN` が未設定または `1`)。実際には投稿せず `[DRY RUN] 投稿内容: ...` とコンソール表示するだけです。
-- 本番投稿するには `TWEET_DRY_RUN=0` を設定し、かつ `X_API_KEY` / `X_API_SECRET` / `X_ACCESS_TOKEN` を設定します。これらが欠けていると `実投稿には X_API_KEY / X_API_SECRET / X_ACCESS_TOKEN が必要です。` と表示して終了します。
-
-```powershell
-$env:TWEET_DRY_RUN = "0"
-$env:X_API_KEY = "..."
-$env:X_API_SECRET = "..."
-$env:X_ACCESS_TOKEN = "..."
-dotnet run --project TwitterBot -- --once
-```
+- 未設定・空・`1` では生成した本文を端末に表示します。外部 LLM の通信・料金は発生し得ます。投稿、履歴更新、保守や初回移行は実行しません。
+- 本番は送信先と投稿権限を確認し、`X_ACCESS_TOKEN` を安全な方法で設定したうえで `TWEET_DRY_RUN=0` を指定します。未解決の操作は [確認と復旧の手順](../design.md#公開と復旧) に従ってください。
 
 **投稿の仕様**(AppConfig / TweetGenerator / TweetScheduler)
 
 - **投稿時間帯**: 9 時以上 24 時未満(`TweetActiveHourStart`〜`TweetActiveHourEnd`)。時間外は `投稿時間外のためスキップ` と表示。
 - **投稿間隔**: 180〜360 分(`TweetMinIntervalMin`〜`TweetMaxIntervalMin`)のランダム(両端含む)。常駐時は 1 回投稿するたびにこの分数だけ待機。
-- **生成と検証**: LLM に `{"tweet": "...", "kind": "daily|announce|thanks|question"}` の JSON のみを出力させ、パース → 140 字以内(Unicode コードポイント数で計数、絵文字は 1 文字)→ 禁止ワードフィルタ → `data/memory.json` の直近ツイートとの完全重複、を検証します。失敗したら再生成(最大 3 回)。3 回とも失敗したら今回はスキップ(`生成に3回失敗したため今回はスキップ`)。
+- **生成と検証**: LLM に `{"tweet": "...", "kind": "daily|announce|thanks|question"}` の JSON のみを出力させ、パース → 140 字以内(Unicode コードポイント数で計数、絵文字は 1 文字)→ 禁止ワードフィルタ → SQLite の直近ツイートとの完全重複、を検証します。失敗したら再生成(最大 3 回)。3 回とも失敗したら今回はスキップ(`生成に3回失敗したため今回はスキップ`)。
 - コンテキストには現在日時・曜日・直近の配信メモ・直近ツイート最大 10 件が渡されます。
-- 投稿(または dry-run)後、本文を `data/memory.json` の `recent_tweets` に記録(最大 20 件 = `RecentTweetsKeep`)して重複を防ぎます。
+- 本番の公開確定後に SQLite へ投稿履歴を反映します。失敗した場合は `--publish-status` で公開状態を確認します。
 - `Ctrl+C` で待機ループを抜けて終了します。
 
 ### 4.4 GameCommentary — ゲーム実況
@@ -351,7 +344,7 @@ dotnet run --project GameCommentary -- --window "Minecraft" --game minecraft
 
 ## 5. 感情タグとスタイル切替
 
-配信・ゲーム実況の音声モードでは、キャラクターが発話の**先頭に感情タグを 1 つ**付けます(`$PERSONA_DIR/character.md` で定義)。タグは読み上げられず、VOICEVOX のスタイル(声色)切り替えに使われます。本文はタグの後に続きます。
+配信・ゲーム実況の音声モードでは、キャラクターが発話の**先頭に感情タグを 1 つ**付けます(live_system.md / game_system.md で定義)。タグは読み上げられず、VOICEVOX のスタイル(声色)切り替えに使われます。本文はタグの後に続きます。
 
 ### タグ一覧と既定スタイル ID
 
@@ -392,13 +385,13 @@ $env:VOICEVOX_EMOTION_STYLES = "joy=1,sad=22,angry=7"
 | ファイル | 役割 |
 |---|---|
 | `persona.json` | マニフェスト(表示名・slug・VOICEVOX 話者ID・感情スタイル・追加禁止ワード) |
-| `character.md` | **共通人格 = キャラの魂**(名前・一人称・口調・性格・生活背景・感情タグ規約・禁止事項)。すべてのモードで読み込まれる唯一の真実 |
+| `soul.md` | 人格の正本。名前、一人称、口調、価値観、視聴者との距離感や発言例を記述する。旧 `character.md` は `soul.md` がない場合のみ使用する |
 | `live_system.md` | 配信モード専用の指示(2〜3 文で返す、記号を使わない、複数コメントから 1 つ選ぶ、感情タグを先頭に付ける等) |
 | `tweet_system.md` | ツイートモード専用の指示(生活感の出し方、140 字以内、JSON 形式で出力する等) |
 | `game_system.md` | ゲーム実況モード専用の指示(画面を見て 3〜5 文で実況、繰り返し回避等) |
 | `knowledge/<名前>.md` | ゲーム知識(任意)。`--game <名前>` / `GAME_KNOWLEDGE` で実況コンテキストに結合 |
 
-各モードは「character.md + そのモードの system md」を結合してシステムプロンプトにします。口調や設定を変えたいときは `character.md` を、モードごとの振る舞いを変えたいときは各 system md を編集してください。別人格に切り替えるときは `PERSONA_DIR` を別のペルソナディレクトリに向けます。
+通常の配信・投稿・振り返りでは共通ルール、人格の原本、モード別の指示を組み合わせます。`Reflect --interview` は聞き手として動作し、原本を編集対象として user メッセージに一度だけ渡します。提案は原本とは別に保存し、採用する内容は人間が確認します。口調や設定を変えたいときは `soul.md` を、モードごとの振る舞いを変えたいときは各 system md を編集してください。別人格に切り替えるときは `PERSONA_DIR` を別のペルソナディレクトリに向けます。
 
 `CHARACTER_NAME` 環境変数はコンソールログの表示名を変えるだけで、人格には影響しません。
 
@@ -406,27 +399,12 @@ $env:VOICEVOX_EMOTION_STYLES = "joy=1,sad=22,angry=7"
 
 ## 7. データファイル
 
-### data/memory.json
+### 人格別の記憶と公開ログ
 
-配信と TwitterBot が共有する簡易メモリです。`DataDir`(既定 `data`)配下に自動生成されます。日本語はエスケープされずそのまま保存されます。
+`AITUBER_DATA_DIR` には絶対パスを指定します。省略時は作業ディレクトリの `data` を使います。複数の起動方法から同じ記憶・発話ロック・公開ログを使うには、同じデータルートを指定してください。設定の変更で既存データは移動しません。
 
-```json
-{
-  "stream_notes": [
-    { "date": "2026-07-11 22:30", "summary": "今日は新しいスープゲームに挑戦した話をした。" }
-  ],
-  "recent_tweets": [
-    "スープ作りすぎて鍋が渋滞してる。えへへ。"
-  ]
-}
-```
-
-| キー | 書き込み側 | 読み取り側 | 内容 |
-|---|---|---|---|
-| `stream_notes` | Live(配信終了時) | TwitterBot | 配信内容の要約。最大 10 件保持 |
-| `recent_tweets` | TwitterBot(投稿後) | TwitterBot | 投稿済みツイート本文(新しい順)。最大 20 件保持。重複投稿の回避に使う |
-
-TwitterBot は配信メモを読んで「配信お礼 / 次回予告」ツイートに活用し、直近ツイートを読んで重複を避けます。手で編集しても構いませんが、有効な JSON を保ってください。
+- `<slug>/memory.sqlite3` または暗号化 DB で記憶と公開履歴を管理します。旧 `memory.json` は初回移行用の原本です。閲覧では取り込まれません。先に保全し、`dotnet run --project MemoryTool -- init` で初期化できます。手動編集や稼働中のファイルの同期は避け、[記憶の運用手順](memory-operations.md) に従ってください。
+- `<slug>/publish-log.jsonl` には実投稿の本文も残ります。アクセスと保持期間を管理してください。セッション記録で発話・診断の本文を省略する `SESSION_RECORD_OMIT_TEXT=1` は公開ログに影響しません。
 
 ---
 
@@ -451,7 +429,7 @@ TwitterBot は配信メモを読んで「配信お礼 / 次回予告」ツイー
 | Live で `[skip] ...` / `[skip] フィルタに掛かった応答: ...` | 応答が禁止ワードに該当 | 仕様どおり応答とそのターン履歴を破棄して継続。対処不要 |
 | `'xxx' を含むウィンドウが見つかりません。 現在開いているウィンドウ一覧: [...]` | 実況対象ウィンドウのタイトルが不一致 | 一覧の文字列に合わせて `--window` / `WINDOW_TITLE_FRAGMENT` を修正。対象アプリを起動しておく |
 | `対象ウィンドウのサイズが不正です (...)。最小化されていませんか?` | 対象ウィンドウが最小化 | ウィンドウを表示状態にする |
-| TwitterBot `実投稿には X_API_KEY / X_API_SECRET / X_ACCESS_TOKEN が必要です。` | `TWEET_DRY_RUN=0` だが X キー不足 | 3 つを設定するか、`TWEET_DRY_RUN=1`(dry-run)に戻す |
+| TwitterBot が本番投稿を開始できない | 投稿権限のあるユーザートークンが未設定 | `X_ACCESS_TOKEN` を確認するか、`TWEET_DRY_RUN=1` に戻す |
 | TwitterBot `生成に3回失敗したため今回はスキップ` | JSON パース・140 字・フィルタ・重複の検証に 3 回連続で失敗 | 一時的なら次サイクルで回復。頻発するなら `tweet_system.md` や禁止ワードを見直す |
 | Setup 保存後も各モードに反映されない | ユーザー環境変数は既存セッションに反映されない | ターミナルを開き直してから起動 |
 
@@ -487,7 +465,7 @@ dotnet test
   - `display-name` が拾えること(空のユーザーは login 名にフォールバック)、本文中の `:` や絵文字が壊れないこと。
   - 長時間接続で `PING`/`PONG` により切断されず、切断時は自動再接続すること。
 - **VB-CABLE → PuruPuruPNGTuber → OBS の口パク一連**: 実機で音声がアバターの口パクに反映されるか(Phase A の完了条件)。
-- **X 本番投稿(`TWEET_DRY_RUN=0`)**: 実アカウントへの投稿成功と、`data/memory.json` への記録・重複回避。
+- **X 本番投稿(`TWEET_DRY_RUN=0`)**: 実アカウントへの投稿成功と、SQLite への履歴反映・重複回避。
 - **ゲーム実況の実機キャプチャ**: 実際のゲームウィンドウで既定の WGC 方式が中身を取得できるか
   (ウィンドウモードでは管理者権限のゲームを含め確認済み。**フルスクリーン専有モードでの挙動は未確認**)。
 

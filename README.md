@@ -6,9 +6,11 @@ Claude API を頭脳とする AITuber(AIバーチャル配信者)を動かすた
 
 ## できること
 
+第4段階では、記憶をローカル SQLite に保存し、Studio の [記憶の確認画面](http://127.0.0.1:5100/memory.html) で候補の確認・修正・承認・削除ができます。配信後の要約は承認待ちとなり、視聴者別記憶は既定無効です。旧 JSON の一度だけの取り込み・保持期間・告知・削除の運用は [記憶ストアの手順](docs/memory-operations.md) を参照してください。
+
 ### 1. AIキャラクターとのおしゃべり(実装済み)
 
-ペルソナパッケージ(後述)の `character.md` に書かれた人格を読み込み、LLM が視聴者コメントに応答します。
+ペルソナパッケージ(後述)の `soul.md` に書かれた人格を読み込み、LLM が視聴者コメントに応答します。
 応答は VOICEVOX で音声合成され、VB-CABLE 経由で PuruPuruPNGTuber に渡ることで
 アバターが口パクします。
 
@@ -20,8 +22,7 @@ Claude API を頭脳とする AITuber(AIバーチャル配信者)を動かすた
 - **会話の文脈を保つ**: 直近12ターンの会話履歴を渡すため、話の流れを踏まえた返答をします
 - **コメントが途切れたら自動でフリートーク**: 45秒コメントが無ければ自分から話し始めます
 - **禁止ワードフィルタ**: 不適切な応答は破棄して発話しません
-- **配信メモの自動生成**: 配信終了時に内容を要約して `data/<ペルソナslug>/memory.json` に保存し、
-  X への投稿ネタとして再利用できます
+- **配信メモの自動生成**: 配信終了時に内容を要約して SQLite に保留候補として保存します。承認と用途の指定後に X の投稿に利用できます
 - **人格を差し替えられる**: 人格は「ペルソナパッケージ」として外部ディレクトリ/別リポジトリで管理し、
   環境変数 `PERSONA_DIR` の向け替えだけで別キャラとして起動できます(後述)
 - **YouTube Live / Twitch のコメント取得に対応**: `--youtube <videoId|URL>` または
@@ -103,9 +104,9 @@ dotnet run --project Setup
   未設定のまま保存対象から外せます
 - 音声出力デバイスは現在利用可能なデバイス一覧から選択できます
 - 保存すると **ユーザー環境変数** に書き込まれ、
-  新しく起動した Live / Chat / PostX から有効になります
+  新しく起動した Live / Chat / TwitterBot から有効になります
   (既に開いている PowerShell / CMD セッションには反映されません)
-- X 認証情報を保存した場合は `PostX/.env` も同時に更新されます
+- TwitterBot の本番投稿では投稿権限付き OAuth 2.0 ユーザートークン `X_ACCESS_TOKEN` を使います。期限前に手動更新してください。Setup は `PostX/.env` を変更しません
 
 ### Live - 配信本体
 
@@ -117,7 +118,7 @@ dotnet run --project Live -- --console
 
 コメントを入力すると、キャラクターが応答して喋ります。
 45秒放置すると自分からフリートークを始めます。
-`Ctrl+C` で終了すると、その日の配信内容を要約して `data/<ペルソナslug>/memory.json` に保存します。
+`Ctrl+C` で終了すると、その日の配信内容を要約して SQLite に保留候補として保存します。
 
 実配信のコメントを取得する場合:
 
@@ -195,30 +196,15 @@ dotnet run --project Chat
 
 コンソールから入力したテキストを X に投稿するコマンドラインツールです。
 
-1. `.env.sample` を `.env` にコピーします。
+リポジトリルートから `dotnet run --project PostX` を実行します。`TWEET_DRY_RUN` の未設定・空・`1` はプレビューです。`0` の場合だけ `X_CLIENT_ID` と `X_CLIENT_SECRET` で対話認可し、TwitterBot と同じ公開ログに記録します。作業ディレクトリの非公開 `.env` を使う場合も既存の環境変数が優先されます。人格・データルートを他の CLI と揃えてください。
 
-   ```
-   cp PostX/.env.sample PostX/.env
-   ```
+### 自動投稿の確認と復旧
 
-2. `.env` を編集して X API 認証情報を設定します。
+TwitterBot と BlogBot はそれぞれ `TWEET_DRY_RUN`、`BLOG_DRY_RUN` の明示的な `0` でのみ公開します。未設定・空・`1` はプレビューです。生成には外部 LLM を利用します。未解決時は [復旧手順](design.md#公開と復旧) を参照してください。
 
-   ```
-   X_CONSUMER_KEY=your_consumer_key
-   X_CONSUMER_SECRET=your_consumer_secret
-   X_ACCESS_TOKEN=your_access_token
-   X_ACCESS_TOKEN_SECRET=your_access_token_secret
-   ```
+### 記憶の引継ぎ
 
-   認証情報は [X Developer Portal](https://developer.twitter.com/en/portal/dashboard) から取得できます。
-
-3. 実行します。
-
-   ```
-   dotnet run --project PostX
-   ```
-
-4. プロンプトが表示されたら、投稿するメッセージ(280文字以内)を入力します。
+旧版から更新する前に、必要な `data/<slug>/memory.json` を退避してください。追跡から外れた旧ファイルは Git の更新時に削除される場合があります。DB の閲覧では移行しません。初回書込みの前に [保全・暗号化・初期化](docs/memory-operations.md) を確認してください。
 
 ## ペルソナ(人格)の差し替え
 
@@ -241,7 +227,8 @@ dotnet run --project Live -- --console
 | ファイル | 必須 | 役割 |
 |---|---|---|
 | `persona.json` | ○ | マニフェスト(表示名・slug・VOICEVOX 話者ID・感情スタイル・追加禁止ワード) |
-| `character.md` | ○ | 共通人格(名前・口調・性格・禁止事項)= キャラの魂 |
+| `soul.md` | ○ | 人格の正本(名前・口調・性格・価値観・避けたい振る舞い) |
+| `character.md` | 互換 | soul.md がない場合のみ読み込む旧形式 (非推奨) |
 | `live_system.md` | 使うモードのみ | 配信モード専用の指示 |
 | `tweet_system.md` | 〃 | ツイートモード専用の指示 |
 | `game_system.md` | 〃 | ゲーム実況モード専用の指示 |
@@ -249,10 +236,12 @@ dotnet run --project Live -- --console
 | `knowledge/<名前>.md` | 任意 | ゲーム知識(実況で `--game <名前>` / `GAME_KNOWLEDGE` を指定したとき使用) |
 
 - 必須ファイルや起動するモードの md が無い場合は、不足ファイル名を示して起動時にエラーになります
+- schema v1 のまま `soul.md` を優先します。旧 `character.md` のみでも警告付きで動作し、両方ある場合は警告して `soul.md` だけを使います。自動コピー・削除・結合はしません。[移行手順](docs/persona-architecture.md#soulmd-への移行-schema-v1)で内容を確認してください。
+- 感情タグや文字数・JSON 等の出力契約はモード指示に置きます。Reflect は `soul.md` 宛ての提案を別ファイルに出し、人間が手で反映します。
 - 設定の優先順位は「エンジンのデフォルト値 < persona.json < 環境変数」です。
   たとえば話者 ID は persona.json の `voice.speakerId` が使われ、環境変数 `VOICEVOX_SPEAKER_ID` を
   設定した場合のみそちらが優先されます
-- 配信メモやツイート履歴は `data/<slug>/memory.json` にペルソナごとに保存されます
+- 配信メモやツイート履歴は `data/<slug>/` の SQLite に保存されます。`memory.json` は初回移行用です。作業ディレクトリが異なる場合は `AITUBER_DATA_DIR` に同じ絶対パスを指定してください
 - 同梱の [personas/default/](personas/default/) はフォーマットの実例を兼ねたサンプルです。
   新しいペルソナを作るときはこれをコピーして書き換えてください
 

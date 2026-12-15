@@ -101,8 +101,9 @@ public class CommentaryLoopTests : IDisposable
             new FakeWindowCapture(toThrow: new InvalidOperationException("キャプチャ失敗")), speaker, log: logs.Add);
         await captureFailed.RunOnceAsync();
 
-        Assert.Contains(logs, m => m.StartsWith("[skip]") && m.Contains("@メンションだよ"));
-        Assert.Contains(logs, m => m.StartsWith("[error]") && m.Contains("キャプチャ失敗"));
+        Assert.Contains(logs, m => m.StartsWith("[skip]") && m.Contains("フィルタ"));
+        Assert.Contains(logs, m => m.StartsWith("[error]") && m.Contains(nameof(InvalidOperationException)));
+        Assert.DoesNotContain(logs, m => m.Contains("@メンションだよ") || m.Contains("キャプチャ失敗"));
     }
 
     [Fact]

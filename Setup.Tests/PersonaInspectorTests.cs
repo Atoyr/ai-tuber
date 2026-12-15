@@ -90,4 +90,32 @@ public class PersonaInspectorTests : IDisposable
         Assert.False(ok);
         Assert.Contains("persona.json", summary);
     }
+
+    [Theory]
+    [InlineData(true, false, "soul.md", false)]
+    [InlineData(false, true, "character.md", true)]
+    [InlineData(true, true, "soul.md", true)]
+    public void TryInspect_ShowsSelectedFileAndMigrationWarnings(bool soul, bool legacy, string selected, bool warned)
+    {
+        if (!legacy) { File.Delete(Path.Combine(_personaDir, "character.md")); }
+        if (soul) { File.WriteAllText(Path.Combine(_personaDir, "soul.md"), "canonical personality"); }
+        File.WriteAllText(Path.Combine(_personaDir, "reflect_system.md"), "reflect");
+        File.WriteAllText(Path.Combine(_personaDir, "interview_system.md"), "interview");
+
+        Assert.True(PersonaInspector.TryInspect(_personaDir, out string summary));
+        Assert.Contains("人格の正本: " + selected, summary);
+        Assert.Equal(warned, summary.Contains("警告:"));
+        Assert.Contains("reflect_system.md", summary);
+        Assert.Contains("interview_system.md", summary);
+    }
+
+    [Fact]
+    public void TryInspect_MissingSoulAndLegacy_ReturnsActionableError()
+    {
+        File.Delete(Path.Combine(_personaDir, "character.md"));
+        Assert.False(PersonaInspector.TryInspect(_personaDir, out string summary));
+        Assert.Contains("soul.md", summary);
+        Assert.Contains("character.md", summary);
+        Assert.Contains(_personaDir, summary);
+    }
 }

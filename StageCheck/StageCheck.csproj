@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- 参照先 GameCommentary (WindowCapture / WGC) に合わせる。Windows 専用のローカル検証ツール -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Medoz.StageCheck</RootNamespace>
+    <AssemblyName>Medoz.StageCheck</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GameCommentary\GameCommentary.csproj" />
+    <ProjectReference Include="..\Voicevox\Medoz.Voicevox.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Medoz.StageCheck.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -22,6 +22,8 @@ public sealed class LiveSessionOptions
     public int SpeakerId { get; set; } = 3;
 
     /// <summary>感情タグ → VOICEVOX スタイルID のマッピング。</summary>
+    public int? StyleSpeakerId { get; init; }
+    public IReadOnlyCollection<string>? AllowedEmotions { get; init; }
     public IReadOnlyDictionary<string, int> EmotionStyleIds { get; set; } = new Dictionary<string, int>();
 
     /// <summary>
@@ -29,6 +31,12 @@ public sealed class LiveSessionOptions
     /// (再開時に溜まったコメントを処理する)。「合成はするが再生しない」ではなく応答生成自体を止める。
     /// </summary>
     public bool Paused { get; set; }
+
+    /// <summary>
+    /// この秒数より前に投稿されたコメントは応答対象にせず破棄する (投稿時刻 <see cref="Comment.SentAt"/> が分かるものだけ。
+    /// Twitch / YouTube は投稿時刻を持つ、手入力・コンソールは持たないため期限なし)。0 以下で無効。既定 90 (統合セッションと同じ)。
+    /// </summary>
+    public double CommentMaxAgeSec { get; set; } = 90;
 
     /// <summary>コメントバッチ間隔を <see cref="TimeSpan"/> にしたもの (待機に使う)。</summary>
     public TimeSpan CommentBatchInterval => TimeSpan.FromSeconds(CommentBatchSec);
@@ -40,7 +48,10 @@ public sealed class LiveSessionOptions
         FreetalkAfterSec = FreetalkAfterSec,
         FreetalkEnabled = FreetalkEnabled,
         SpeakerId = SpeakerId,
+        StyleSpeakerId = StyleSpeakerId,
+        AllowedEmotions = AllowedEmotions,
         EmotionStyleIds = EmotionStyleIds,
         Paused = Paused,
+        CommentMaxAgeSec = CommentMaxAgeSec,
     };
 }

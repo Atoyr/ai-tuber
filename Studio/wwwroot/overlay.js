@@ -55,6 +55,8 @@ function subtitleDuration(text) {
 }
 
 let subtitleTimer = null;
+// 再生終了後に字幕を残す時間 (統合セッションの subtitle-end 用)
+const SUBTITLE_LINGER_MS = 1500;
 
 function showSubtitle(rawText) {
   if (!SHOW_SUBTITLE) return;
@@ -122,19 +124,28 @@ function appendComment(author, text) {
 async function setupAvatar() {
   if (!SHOW_AVATAR) return;
 
-  let url = PARAMS.get("avatarUrl");
-  if (!url) {
-    try {
-      const res = await fetch("/api/overlay/config");
-      const config = await res.json();
-      url = config.avatarUrl;
-    } catch (_) {
-      // Studio に繋がらない場合はアバター無しで字幕だけ動かす (配信を止めない)
-      return;
+  try {
+    const res = await fetch("/api/overlay/config");
+    if (!res.ok) return;
+    const config = await res.json();
+    const raw = PARAMS.get("avatarUrl") || avatarFrame.dataset.defaultSrc ||
+      (Object.hasOwn(config, "selected") ? config.selected : config.avatarUrl);
+    if (!raw) return;
+    const target = new URL(raw, location.href);
+    if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) return;
+    const allowed = new Set([location.origin]);
+    if (config.avatarUrl) {
+      const configured = new URL(config.avatarUrl);
+      if (["127.0.0.1", "localhost", "[::1]"].includes(configured.hostname) &&
+          !configured.username && !configured.password) allowed.add(configured.origin);
     }
+    if (!allowed.has(target.origin)) return;
+    if (target.origin === location.origin &&
+        !["/potofu.html", "/potofu-live2d.html", "/avatar/png", "/avatar/live2d"].includes(target.pathname)) return;
+    avatarFrame.src = target.href;
+  } catch {
+    return; // Keep subtitles and comments running even if avatar setup fails.
   }
-  if (!url) return;
-  avatarFrame.src = url;
   avatarFrame.hidden = false;
 }
 
@@ -156,8 +167,22 @@ function connectEvents() {
     });
   };
 
-  bind("reply", (payload) => showSubtitle(payload.text));
-  bind("commentary", (payload) => showSubtitle(payload.text));
+  // synced (統合セッション) の reply / commentary は再生後の記録なので字幕にしない。
+  // 字幕は実際の再生開始 (subtitle) で出し、再生終了 (subtitle-end) で少し残して消す
+  bind("reply", (payload) => { if (!payload.synced) showSubtitle(payload.text); });
+  bind("commentary", (payload) => { if (!payload.synced) showSubtitle(payload.text); });
+  let currentSegment = null;
+  bind("subtitle", (payload) => {
+    currentSegment = `${payload.utteranceId}#${payload.segment}`;
+    showSubtitle(payload.text);
+  });
+  bind("subtitle-end", (payload) => {
+    if (currentSegment !== `${payload.utteranceId}#${payload.segment}`) return;
+    currentSegment = null;
+    // 中断・失敗はすぐ消す。完了は読み終わるまで少しだけ残す (次の文が来たら置き換わる)
+    if (subtitleTimer) clearTimeout(subtitleTimer);
+    subtitleTimer = setTimeout(hideSubtitle, payload.outcome === "completed" ? SUBTITLE_LINGER_MS : 0);
+  });
   bind("comments", (payload) => {
     for (const comment of payload.comments || []) {
       appendComment(comment.author, comment.text);

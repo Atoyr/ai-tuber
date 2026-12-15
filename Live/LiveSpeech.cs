@@ -11,7 +11,7 @@ public sealed class FilterViolationException : Exception
     public string Sentence { get; }
 
     public FilterViolationException(string sentence)
-        : base($"フィルタに掛かった応答: {sentence}")
+        : base("フィルタに掛かった応答 (本文は表示しません)")
         => Sentence = sentence;
 }
 
@@ -31,10 +31,12 @@ public static class LiveSpeech
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         string currentEmotion = string.Empty;
+        var generated = new StringBuilder();
 
-        await foreach (string sentence in SentenceSplitter.SplitAsync(tokens, ct))
+        await foreach (string sentence in SentenceSplitter.SplitAsync(LiveSession.CancellableTokens(tokens, ct), ct))
         {
-            if (!filter.IsSafe(sentence))
+            generated.Append(sentence);
+            if (!filter.Check(generated.ToString(), ModerationPurpose.LiveSpeech).Allowed)
             {
                 throw new FilterViolationException(sentence);
             }
@@ -44,14 +46,18 @@ public static class LiveSpeech
             {
                 currentEmotion = parsed.Emotion; // 先頭文で決めた感情を以降のタグ無し文にも適用する
             }
-            if (parsed.Text.Length == 0)
+            string body = EmotionTagParser.StripTags(parsed.Text);
+            if (body.Length == 0)
             {
                 continue; // タグだけの文 (読み上げる本文が無い) はスキップ
             }
 
             int styleId = styleMap.Resolve(currentEmotion);
-            spokenText.Append(parsed.Text);
-            yield return new SpeechSegment(parsed.Text, styleId);
+            if (!filter.Check(body, ModerationPurpose.LiveSpeech).Allowed ||
+                !filter.Check(spokenText.ToString() + body, ModerationPurpose.LiveSpeech).Allowed)
+                throw new FilterViolationException("");
+            spokenText.Append(body);
+            yield return new SpeechSegment(body, styleId);
         }
     }
 }

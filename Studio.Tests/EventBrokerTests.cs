@@ -12,6 +12,19 @@ public class EventBrokerTests
     private static SseEvent Ev(int n) => new("log", $"{{\"n\":{n}}}");
 
     [Fact]
+    public async Task TransientEventsReachActiveSubscribersWithoutEnteringReplay()
+    {
+        var broker = new EventBroker();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var subscription = broker.SubscribeAsync(cts.Token, replay: false).GetAsyncEnumerator();
+        var next = subscription.MoveNextAsync().AsTask();
+        broker.PublishTransient(new SseEvent("audio-level", "{\"level\":0.5}"));
+        Assert.True(await next);
+        Assert.Equal("audio-level", subscription.Current.Name);
+        Assert.Empty(broker.Snapshot());
+    }
+
+    [Fact]
     public void 容量を超えたら古いイベントから落ちる()
     {
         var broker = new EventBroker(capacity: 200);
@@ -201,5 +214,22 @@ public class EventBrokerTests
             await Task.Delay(10);
         }
         throw new TimeoutException($"イベントが {count} 件届きませんでした。");
+    }
+    [Fact]
+    public async Task TransientFloodCannotEvictSubtitleEnd()
+    {
+        var broker = new EventBroker();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        await using var subscription = broker.SubscribeAsync(cts.Token, false).GetAsyncEnumerator();
+        var first = subscription.MoveNextAsync().AsTask();
+        broker.Publish(new("subtitle", "{}"));
+        Assert.True(await first);
+        broker.Publish(new("subtitle-end", "{}"));
+        for (int i = 0; i < 2000; ++i) broker.PublishTransient(new("audio-level", i.ToString()));
+        Assert.True(await subscription.MoveNextAsync());
+        Assert.Equal("subtitle-end", subscription.Current.Name);
+        Assert.True(await subscription.MoveNextAsync());
+        Assert.Equal("1999", subscription.Current.Data);
+        Assert.Equal(0, broker.DroppedCount);
     }
 }

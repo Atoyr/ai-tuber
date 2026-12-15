@@ -64,6 +64,7 @@ public class TweetMessagesTests
 
     [Theory]
     [InlineData("{\"tweet\": \"こんにちは\", \"kind\": \"daily\"}", "こんにちは")]
+    [InlineData("```json\n{\"tweet\":\"```json```\"}\n```", "```json```")]
     [InlineData("```json\n{\"tweet\": \"フェンス付き\", \"kind\": \"daily\"}\n```", "フェンス付き")]
     [InlineData("```\n{\"tweet\": \"素のフェンス\", \"kind\": \"daily\"}\n```", "素のフェンス")]
     [InlineData("{\"tweet\": \"  前後空白  \", \"kind\": \"daily\"}", "前後空白")]

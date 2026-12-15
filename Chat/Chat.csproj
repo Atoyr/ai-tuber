@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <ProjectReference Include="..\AiTuber.Core\Medoz.AiTuber.Core.csproj" />
     <ProjectReference Include="..\MultiLLMClient\Medoz.MultiLLMClient.csproj" />
     <ProjectReference Include="..\Voicevox\Medoz.Voicevox.csproj" />
   </ItemGroup>

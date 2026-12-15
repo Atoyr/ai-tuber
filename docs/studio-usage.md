@@ -5,7 +5,7 @@
 VOICEVOX / PuruPuruPNGTuber の起動** を行えます。
 設計の詳細は [studio-architecture.md](studio-architecture.md) を参照してください。
 
-- 待ち受けは `http://127.0.0.1:5100` 固定(**localhost のみ**。認証なし・LAN には公開されません)
+- 既定の待ち受けは `http://127.0.0.1:5100`。ループバック限定で、変更操作と記憶の閲覧にはセッショントークンが必要です。
 - 外部投稿(X・ブログ)は行いません。発話・キャプチャ・プロセス起動のみです
 - APIキーの表示・編集はできません(配信中に画面共有しても映らないようにするため。
   変更は Setup ツールで行います)
@@ -69,7 +69,7 @@ dotnet run --project Studio -- --open  # 既定ブラウザを自動で開く
    - `youtube` — target に videoId / URL(要 `YOUTUBE_API_KEY`)
    - どのソースでもコメント注入フォームは併用できます(配信中のテストコメント差し込み)
 3. コメントに応答して発話し、会話ログに流れます。45秒(変更可)コメントが無ければフリートーク
-4. **[配信停止]** — Ctrl+C 相当。配信メモを要約して `data/<ペルソナslug>/memory.json` に保存してから停止
+4. **[配信停止]** — Ctrl+C 相当。配信メモを要約し、審査後に選択人格の SQLite へ保留候補として保存
 
 起動失敗(APIキー未設定・ペルソナ不足・出力デバイス無しなど)は、原因がそのまま
 エラーメッセージとして会話ログに表示されます。
@@ -106,27 +106,88 @@ dotnet run --project Studio -- --open  # 既定ブラウザを自動で開く
 - CLI(`dotnet run --project Live -- --console`)は studio.json を読みません(従来どおり)
 - studio.json を消せば UI での変更をすべてリセットできます
 
+## 運用状態パネル(観測値)
+
+直近の配信・統合セッションの初回発話までの時間・応答遅延・最長沈黙・繰り返し候補・審査不許可・期限切れ・失敗・
+コメント破棄件数を表示します(実行中は5秒ごとに更新)。視聴者の名前・本文は表示も記録もしません。
+`SESSION_RECORD=1` で起動すると評価用の記録を `data/<slug>/sessions/` に保存し、配信後に
+`dotnet run --project Evaluate -- --report <記録>` で評価記録の下書きを作れます(詳細は [evaluation.md](evaluation.md))。
+
+## 設定とアバター
+
+設定元の一覧から項目ごとに上書きを解除できます。実行中の人格は停止まで維持されます。画面取得は大文字小文字を区別せず、完全一致を優先します。複数候補に一致する場合は一意なタイトルを指定してください。
+
+OBS のブラウザーソースには `/overlay` を使います。`/avatar/png` と `/avatar/live2d` は調整用で、`?obs=1` を付けると透過表示します。旧 URL も利用できます。SDK、モデル、PNG の状態は Studio 画面か `GET /api/overlay/config` で確認します。[人格設定例](../design.md#13-personajson-スキーマ契約アバター感情スタイル統合) を参照してください。
+
+### ぽとふのゲーム＋雑談画面
+
+Studio の「ゲーム＋雑談（ぽとふ）」でプレビューを開き、「URLをコピー」で OBS 用 URL を取得します。既定は `http://127.0.0.1:5100/game-talk/` です。ぽとふの Live2D モデルと Cubism Web SDK を使用します。ゲーム部分は透明なので、Studio のプレビューだけではゲーム映像は表示されません。
+
+1. OBS の基本解像度を 1920×1080 にし、専用シーンを作成します。
+2. 「ゲームキャプチャ」でプレイするゲームを指定します。「変換の編集」で左上を基準に X=32、Y=96、幅 1456、高さ 819 に配置します。16:9 以外は縦横比を保って枠内に収めます。
+3. 「ブラウザ」をゲーム映像より上に置き、コピーした URL を指定します。幅 1920、高さ 1080、位置 (0, 0)、カスタム CSS は空欄です。アバターと字幕を含むため、通常の `/overlay` は重ねません。
+4. 音声は別途 OBS に取り込みます。ローカルプレビューでゲームの四隅、ぽとふの表情、字幕、音声ミキサーを確認します。
+
+右上には新しいコメントを最大3件、各2行まで表示します。各コメントは45秒で消え、空欄になると「今日のお題」に戻ります。下の字幕は発話に合わせて最大3行まで表示し、収まらない部分は省略します。
+
+上部のゲーム名は `topic`、コメント待ちのお題は `question` で変更できます。例として `http://127.0.0.1:5100/game-talk/?topic=秋の収穫祭&question=かぼちゃならスープ派？プリン派？` を使えます。これらは表示専用で、AI に送信されません。ゲーム映像・コメントの取得やセッションの開始は別途設定してください。
+
+### ぽとふの牧場「秋の収穫祭」をローカルで遊ぶ
+
+「AI 実況」はこの PC のモデルが収穫や料理に反応し、コメントに答えます。「定型実況」は用意した台詞を読み上げます。どちらもゲーム画面の撮影は行いません。ゲームと OBS は同じ Studio の畑を共有し、Studio を終了すると進行状況がリセットされます。
+
+1. ローカルの VOICEVOX エンジンと Studio を起動します。Studio で選択した出力デバイスと話者を確認します。通常の配信・実況・統合セッションは停止しておきます。
+2. Studio の「秋の収穫祭」から [牧場で遊ぶ](http://127.0.0.1:5100/farm/) を開きます。「定型実況をオン」を押すと、音声と字幕が出ます。オフのままでも遊べます。
+3. かぼちゃをクリックするか、矢印キーで選択してスペースで収穫します。連続で収穫したときは、発話が終わってから最新の状況だけを読み上げます。12 個集まったらスープかプリンを選びます。「やり直す」で次の収穫祭が始まります。
+4. OBS に映すときは「秋の収穫祭」の「URLをコピー」を使います。既定は `http://127.0.0.1:5100/game-talk/?farm=1` です。ブラウザソースを 1920×1080 にしてカスタム CSS を空にします。ゲームとアバターの両方が含まれるので、ゲームキャプチャは不要です。VOICEVOX の出力は別の音声ソースとして一度だけ取り込みます。
+5. 「定型実況をオフ」で読み上げを中断できます。OBS やプレビューを更新しても実況は再生されません。ポートを変更した場合は両方の URL に同じポートを指定します。
+
+### 牧場で AI 実況と雑談をする
+
+Windows x64 で Studio を停止し、VOICEVOX を起動してからリポジトリ直下で実行します。現在の人格、SDK、話者、出力先の設定を使用します。以下はこの PC のぽとふ用の設定例です。
+
+```powershell
+$env:PERSONA_DIR = (Resolve-Path ..\ai-tuber-potofu).Path
+$env:CUBISM_WEB_SDK_DIR = (Get-Content -Raw -Encoding UTF8 data\live2d.json | ConvertFrom-Json).sdkDirectory
+$env:VOICEVOX_URL = 'http://127.0.0.1:50021'
+$env:VOICEVOX_OUTPUT_DEVICE = 'Voicevox (Elgato Virtual Audio)'
+$env:VOICEVOX_SPEAKER_ID = '3'
+.\scripts\start-farm-ai.ps1 -ModelDirectory E:\AiTuber-Local
+```
+
+初めてモデルを用意する PC では末尾に `-Install` を付けます。llama.cpp の Windows Vulkan 版と Qwen3-4B-Instruct-2507 Q4_K_M を計約 2.54 GB ダウンロードし、SHA256 を照合します。配置済みで Studio も Release ビルド済みなら `-NoBuild` で再ビルドを省略できます。推論サーバーは 127.0.0.1 の 5118 番だけで待ち受け、Studio と起動ごとに作る認証キーを共有します。終了時は起動した PowerShell で Ctrl+C を押します。
+
+1. [牧場の操作画面](http://127.0.0.1:5100/farm/) で「手動コメント」を選び「AI 実況を開始」を押します。Studio の統合セッションを使用するので、他の配信や実況とは同時に起動できません。
+2. 操作画面下の名前とコメント欄で視聴者役の発言を送信できます。OBS には入力欄や操作ボタンは映りません。手動モードでは配信サービスに接続せず、生成・音声合成とも PC 内で処理します。
+3. 実際のコメントを受け取る場合だけ、開始前に Twitch とチャンネル名、または YouTube と動画 ID を選択します。YouTube には `YOUTUBE_API_KEY` が必要です。コメント取得先には外部接続します。配信開始やチャットへの書き込みは行いません。
+4. ぽとふは今のゲーム状況と直近 4 往復の会話を使います。発話中のコメントは次の応答で扱い、コメントへの返答が 3 回続くと未実況の収穫を優先します。待機時のおしゃべりは Studio のフリートーク設定に従います。牧場 AI は永続記憶を参照せず、終了時の要約も作成しません。
+5. **終わるときは「AI 実況を停止」を押してください。** タブを閉じても Studio 側のセッションは続きます。Studio の「統合停止」でも止められます。
+
 ## API から操作する(curl / AI 検証用)
 
 UI と同じ操作を HTTP で行えます。Claude Code などによる配信状態の確認にも使えます。
 
-```
+変更には起動ごとの `X-Studio-Token` が必要です。以下は Bash と jq の例です。トークンを共有・記録しないでください。配信開始やアプリ起動を含むので、必要な行だけを実行します。
+
+```bash
+token=$(curl -fsS http://127.0.0.1:5100/api/session | jq -er .token)
 curl http://127.0.0.1:5100/api/status                 # 各アプリ・配信の状態
+curl http://127.0.0.1:5100/api/observability          # 直近セッションの観測値 (遅延・沈黙・審査・失敗)
 curl http://127.0.0.1:5100/api/settings               # 実効設定 (シークレットは set/unset のみ)
 curl http://127.0.0.1:5100/api/devices                # 出力デバイス一覧
 curl http://127.0.0.1:5100/api/events                 # SSE (直近200件リプレイ + 追記)
-curl -X POST http://127.0.0.1:5100/api/apps/start-all
-curl -X POST http://127.0.0.1:5100/api/live/start -H "Content-Type: application/json" \
+curl -X POST -H "X-Studio-Token: $token" http://127.0.0.1:5100/api/apps/start-all
+curl -X POST -H "X-Studio-Token: $token" http://127.0.0.1:5100/api/live/start -H "Content-Type: application/json" \
      -d "{\"source\":\"manual\"}"
-curl -X POST http://127.0.0.1:5100/api/live/comment -H "Content-Type: application/json" \
+curl -X POST -H "X-Studio-Token: $token" http://127.0.0.1:5100/api/live/comment -H "Content-Type: application/json" \
      -d "{\"author\":\"テスト\",\"text\":\"こんにちは\"}"
 curl http://127.0.0.1:5100/api/windows                # 可視ウィンドウのタイトル一覧
-curl -X POST http://127.0.0.1:5100/api/commentary/start -H "Content-Type: application/json" \
+curl -X POST -H "X-Studio-Token: $token" http://127.0.0.1:5100/api/commentary/start -H "Content-Type: application/json" \
      -d "{\"window\":\"VALORANT\"}"                   # ゲーム実況開始 (タイトル部分一致)
-curl -X POST http://127.0.0.1:5100/api/commentary/stop
-curl -X PUT  http://127.0.0.1:5100/api/settings -H "Content-Type: application/json" \
+curl -X POST -H "X-Studio-Token: $token" http://127.0.0.1:5100/api/commentary/stop
+curl -X PUT -H "X-Studio-Token: $token" http://127.0.0.1:5100/api/settings -H "Content-Type: application/json" \
      -d "{\"immediate\":{\"freetalkAfterSec\":60}}"
-curl -X POST http://127.0.0.1:5100/api/live/stop      # 配信メモ保存まで行って停止
+curl -X POST -H "X-Studio-Token: $token" http://127.0.0.1:5100/api/live/stop      # 配信メモ保存まで行って停止
 ```
 
 エラーは非2xx + `{"error":"メッセージ"}` で返ります(未配信時のコメント注入は 409 など)。

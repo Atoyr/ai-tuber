@@ -44,6 +44,8 @@ public static class SettingsMerger
     {
         ArgumentNullException.ThrowIfNull(baseConfig);
         var o = overrides;
+        // モデルの既定値は UI で選んだプロバイダのもの。切替前のモデルを流用しない。
+        var selected = baseConfig with { LlmProvider = o?.LlmProvider ?? baseConfig.LlmProvider };
 
         return new EffectiveSettings
         {
@@ -63,7 +65,7 @@ public static class SettingsMerger
             Target = o?.Target ?? "",
             OutputDevice = o?.OutputDevice ?? baseConfig.OutputDeviceName,
             LlmProvider = o?.LlmProvider ?? baseConfig.LlmProvider,
-            LlmModel = o?.LlmModel ?? baseConfig.LlmModel,
+            LlmModel = o?.LlmModel ?? selected.LlmModel,
             PersonaDir = o?.PersonaDir ?? baseConfig.PersonaDir,
         };
     }

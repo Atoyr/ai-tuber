@@ -13,6 +13,7 @@ internal sealed class FakeChatClient : IChatClient
     private string _last = "";
 
     public int CallCount { get; private set; }
+    public IReadOnlyList<ChatMessage>? LastMessages { get; private set; }
 
     public FakeChatClient(params string[] replies)
     {
@@ -23,6 +24,7 @@ internal sealed class FakeChatClient : IChatClient
                                       int maxTokens = 300, CancellationToken ct = default)
     {
         CallCount++;
+        LastMessages = messages.ToList();
         if (_replies.Count > 0)
         {
             _last = _replies.Dequeue();

@@ -1,7 +1,11 @@
 namespace Medoz.MultiLLMClient;
 
 /// <summary>会話履歴の1メッセージ。Role は "user" または "assistant"</summary>
-public record ChatMessage(string Role, string Content);
+public record ChatMessage(string Role, string Content)
+{
+    internal string ValidatedRole => Role is "assistant" or "user" ? Role :
+        throw new ArgumentException("Only user and assistant messages are supported.", nameof(Role));
+}
 
 /// <summary>Vision 用の画像データ。MediaType は "image/jpeg" など</summary>
 public record ImageContent(string MediaType, string Base64Data);

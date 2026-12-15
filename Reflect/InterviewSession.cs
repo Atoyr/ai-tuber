@@ -5,7 +5,7 @@ namespace Medoz.Reflect;
 
 /// <summary>
 /// 壁打ちセッション: インタビュアー(LLM)と開発者の対話履歴を管理し、
-/// 最後に会話全体を character.md への提案 (ReflectionResult) にまとめる。
+/// 最後に会話全体を soul.md への提案 (ReflectionResult) にまとめる。
 /// まとめは 生成 → JSONパース → 禁止ワード検査 で失敗したら再試行 (ReflectionGenerator と同じ方針)。
 /// 失敗した試行の応答は履歴に残さない。
 /// </summary>
@@ -17,6 +17,7 @@ public class InterviewSession
     private readonly int _replyMaxTokens;
     private readonly int _summaryMaxTokens;
     private readonly int _maxAttempts;
+    private SoulDocument _document = new("");
 
     public InterviewSession(Persona persona, ModerationFilter filter,
                             int replyMaxTokens = 500, int summaryMaxTokens = 1500, int maxAttempts = 3)
@@ -30,8 +31,12 @@ public class InterviewSession
 
     /// <summary>壁打ちを開始し、インタビュアーの最初の質問を返す</summary>
     public Task<string> StartAsync(string characterPrompt, MemoryData memory, DateTime now,
-                                   CancellationToken ct = default)
-        => ExchangeAsync(InterviewMessages.BuildOpening(characterPrompt, memory, now), ct);
+                                   CancellationToken ct = default, string referencePrompt = "")
+    {
+        _document = new SoulDocument(characterPrompt);
+        _history.Clear();
+        return ExchangeAsync(InterviewMessages.BuildOpening(characterPrompt, memory, now, referencePrompt), ct);
+    }
 
     /// <summary>開発者の発言を送り、インタビュアーの応答を返す</summary>
     public Task<string> AskAsync(string userText, CancellationToken ct = default)
@@ -39,8 +44,16 @@ public class InterviewSession
 
     private async Task<string> ExchangeAsync(string userText, CancellationToken ct)
     {
-        _history.Add(new ChatMessage("user", userText));
-        string reply = await _persona.GenerateAsync(_history, _replyMaxTokens, ct);
+        // Keep the source and all accepted replies. End the interview instead of silently dropping evidence.
+        if (_history.Count >= 42 || (_history.Count > 0 && userText.Length > 4000))
+            return "対話の上限です。/done でここまでの内容をまとめてください。";
+        var input = new ChatMessage("user", userText);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(90));
+        string reply = await _persona.GenerateAsync([.. _history, input], _replyMaxTokens, deadline.Token);
+        if (!_filter.Check(reply, ModerationPurpose.Reflect).Allowed)
+            return "質問を表示できません。別の話題を入力してください。";
+        _history.Add(input);
         _history.Add(new ChatMessage("assistant", reply));
         return reply;
     }
@@ -57,27 +70,29 @@ public class InterviewSession
                 new("user", InterviewMessages.SummarizeRequest),
             };
 
-            string raw = await _persona.GenerateAsync(messages, _summaryMaxTokens, ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(90));
+            string raw = await _persona.GenerateAsync(messages, _summaryMaxTokens, deadline.Token);
 
             ReflectionResult? result = ReflectionMessages.Parse(raw);
             if (result is null)
             {
-                string preview = raw.Length > 80 ? raw[..80] : raw;
-                Console.WriteLine($"[retry] JSONパース失敗: {preview}");
+                Console.WriteLine("[retry] JSONパース失敗");
                 continue;
             }
 
-            // 提案は character.md に反映されうるので、共通の禁止ワードフィルタを通す
-            string? banned = ReflectionMessages.AllTexts(result)
-                .Select(_filter.FindBannedWord)
-                .FirstOrDefault(w => w is not null);
-            if (banned is not null)
+            // 提案は soul.md に反映されうるので、共通の出力審査 (禁止ワード・個人情報・長さ) を通す
+            string? rejected = ReflectionMessages.AllTexts(result)
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => _filter.Check(t, ModerationPurpose.Reflect))
+                .FirstOrDefault(r => !r.Allowed)?.Reason;
+            if (rejected is not null)
             {
-                Console.WriteLine($"[retry] 禁止ワードを含む提案: {banned}");
+                Console.WriteLine("[retry] 出力審査で拒否");
                 continue;
             }
 
-            return result;
+            return _document.Validate(result);
         }
         return null;
     }

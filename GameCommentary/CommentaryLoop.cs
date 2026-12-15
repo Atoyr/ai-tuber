@@ -1,3 +1,4 @@
+using Medoz.Voicevox;
 using Medoz.AiTuber.Core;
 using Medoz.MultiLLMClient;
 
@@ -20,6 +21,9 @@ public class CommentaryLoop
     private readonly Action<string> _log;
     private readonly int _maxTokens;
     private readonly Action<string>? _onSpeaking;
+    private readonly TimeSpan _generationTimeout;
+    private readonly TimeSpan _speakTimeout;
+    private readonly ICommentaryObserver? _observer;
     private readonly List<string> _history = new();
 
     // Vision に渡す画像のメディアタイプ (WindowCapture は JPEG を返す)
@@ -30,6 +34,12 @@ public class CommentaryLoop
     /// 途切れるため 500 に引き上げた (AppConfig.CommentaryMaxTokens / COMMENTARY_MAX_TOKENS)。
     /// </summary>
     public const int DefaultMaxTokens = 500;
+
+    /// <summary>実況1回の生成 (キャプチャ + Vision) の既定期限。</summary>
+    public static readonly TimeSpan DefaultGenerationTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>実況1回の発話 (合成 + 再生) の既定期限。</summary>
+    public static readonly TimeSpan DefaultSpeakTimeout = TimeSpan.FromSeconds(90);
 
     /// <param name="log">
     /// [error] / [skip] の診断ログの出力先。省略時は Console.WriteLine (CLI の従来挙動)。
@@ -44,7 +54,9 @@ public class CommentaryLoop
     public CommentaryLoop(IWindowCapture capture, Persona persona, ModerationFilter filter,
                           ISpeaker speaker, int historyLimit = 4, string displayName = "ぷる乃",
                           Action<string>? log = null, int maxTokens = DefaultMaxTokens,
-                          Action<string>? onSpeaking = null)
+                          Action<string>? onSpeaking = null,
+                          TimeSpan? generationTimeout = null, TimeSpan? speakTimeout = null,
+                          ICommentaryObserver? observer = null)
     {
         _capture = capture ?? throw new ArgumentNullException(nameof(capture));
         _persona = persona ?? throw new ArgumentNullException(nameof(persona));
@@ -55,6 +67,17 @@ public class CommentaryLoop
         _log = log ?? Console.WriteLine;
         _maxTokens = maxTokens;
         _onSpeaking = onSpeaking;
+        _generationTimeout = generationTimeout ?? DefaultGenerationTimeout;
+        _speakTimeout = speakTimeout ?? DefaultSpeakTimeout;
+        _observer = observer;
+    }
+
+    // 観測の失敗で実況を止めない
+    private void Observe(Action<ICommentaryObserver> notify)
+    {
+        if (_observer is null) return;
+        try { notify(_observer); }
+        catch { /* 観測側の不具合は無視する */ }
     }
 
     /// <summary>直近の実況履歴 (最大 historyLimit 件)。</summary>
@@ -67,61 +90,147 @@ public class CommentaryLoop
     /// </summary>
     public async Task<string?> RunOnceAsync(CancellationToken ct = default)
     {
+        // A bad session configuration is fatal, unlike a transient synthesis failure.
+        ArgumentOutOfRangeException.ThrowIfNegative(_historyLimit);
         string comment;
+        string turnId = Guid.NewGuid().ToString("N")[..12];
+        Observe(o => o.TurnStarted(turnId, DateTimeOffset.Now));
+        using var generationCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        generationCts.CancelAfter(_generationTimeout);
         try
         {
+            ct.ThrowIfCancellationRequested();
             byte[] imageBytes = _capture.CaptureJpeg();
             string base64 = Convert.ToBase64String(imageBytes);
             var image = new ImageContent(ImageMediaType, base64);
             string userText = CommentaryMessages.BuildUserText(_history, _historyLimit);
-            comment = await _persona.GenerateWithImageAsync(image, userText, _maxTokens, ct);
+            comment = await _persona.GenerateWithImageAsync(image, userText, _maxTokens, generationCts.Token).WaitAsync(generationCts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 期限切れ: このキャプチャは諦めて次へ (停止要求ではない)
+            _log($"[error] 実況の生成が期限 ({_generationTimeout.TotalSeconds:0}秒) を超えました (次のキャプチャで再試行)");
+            Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "timeout", null, "実況の生成が期限切れ", "timeout"));
+            return null;
         }
         catch (OperationCanceledException)
         {
+            Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "cancelled", null, "生成前または生成中に停止", "cancelled"));
             throw; // 終了要求はそのまま伝える
         }
         catch (Exception ex)
         {
             // キャプチャ or 生成の失敗: 履歴を汚さずスキップして次へ
-            _log($"[error] {ex.Message} (次のキャプチャで再試行)");
+            _log($"[error] {ex.GetType().Name} (次のキャプチャで再試行)");
+            Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "failed", null,
+                $"キャプチャまたは生成に失敗 ({LlmErrorClassifier.Describe(LlmErrorClassifier.Classify(ex))})", "failure"));
             return null;
         }
 
-        if (!_filter.IsSafe(comment))
+        ModerationResult verdict = _filter.Check(comment, ModerationPurpose.Commentary);
+        string original = comment;
+        if (verdict.Allowed)
         {
-            // フィルタ違反: 応答を破棄し履歴にも入れない
-            _log($"[skip] フィルタに掛かった実況: {comment}");
+            comment = EmotionTagParser.StripTags(comment);
+            verdict = _filter.Check(comment, ModerationPurpose.Commentary);
+            if (verdict.Allowed)
+                verdict = SentenceSplitter.Split(comment).Select(t => _filter.Check(t, ModerationPurpose.Commentary))
+                    .FirstOrDefault(v => !v.Allowed) ?? verdict;
+        }
+        if (!verdict.Allowed)
+        {
+            // フィルタ違反・空・長すぎる・判定不能: 応答を破棄し履歴にも入れない (発話しない)
+            _log($"[skip] フィルタに掛かった実況 ({verdict.Reason})");
+            Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, string.IsNullOrWhiteSpace(comment) ? "empty" : "rejected",
+                null, verdict.Reason, null));
             return null;
         }
 
-        // 安全な実況のみ履歴に積む (末尾 historyLimit 件に制限)
-        _history.Add(comment);
-        if (_history.Count > _historyLimit)
+        void Commit()
         {
-            _history.RemoveRange(0, _history.Count - _historyLimit);
+            _history.Add(comment);
+            if (_history.Count > _historyLimit)
+                _history.RemoveRange(0, _history.Count - _historyLimit);
+            if (_onSpeaking is not null) _onSpeaking(comment);
+            else Console.WriteLine($"{_displayName}: {comment}");
         }
 
-        if (_onSpeaking is not null)
+        using var speakCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        speakCts.CancelAfter(_speakTimeout);
+        object playbackGate = new();
+        bool playbackStarted = false, playbackClosed = false;
+        bool aware = _speaker is IPlaybackAwareSpeaker;
+        void OnPlaybackStarted()
         {
-            _onSpeaking(comment);
+            lock (playbackGate)
+            {
+                if (playbackStarted || playbackClosed) return;
+                playbackStarted = true;
+                Commit();
+                Observe(o => o.PlaybackStarted(turnId, DateTimeOffset.Now, comment));
+            }
         }
-        else
+        bool ClosePlayback()
         {
-            Console.WriteLine($"{_displayName}: {comment}");
+            lock (playbackGate) { playbackClosed = true; return playbackStarted; }
         }
-
         try
         {
-            await _speaker.SpeakAsync(comment, ct);
+            if (_speaker is IPlaybackAwareSpeaker awareSpeaker)
+            {
+                await awareSpeaker.SpeakAsync(awareSpeaker is VoicevoxSpeaker ? original : comment, OnPlaybackStarted, speakCts.Token);
+            }
+            else
+            {
+                await _speaker.SpeakAsync(comment, speakCts.Token);
+                Commit(); // --no-voice 等は表示成功時に確定
+            }
+            if (ClosePlayback())
+            {
+                Observe(o => o.PlaybackEnded(turnId, DateTimeOffset.Now, "completed"));
+                Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "spoken", comment, null, null));
+            }
+            else
+            {
+                // 再生開始を通知しない発話先 (--no-voice 等) では「話した」と断定しない
+                Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "unobserved", null,
+                    aware ? "発話は終わったが再生開始の通知が無かった" : "発話先が再生開始を通知しない", null));
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _log($"[error] 発話が期限 ({_speakTimeout.TotalSeconds:0}秒) を超えたため中止しました");
+            CompleteFailedSpeech("timeout", "発話が期限切れ");
         }
         catch (OperationCanceledException)
         {
+            if (ClosePlayback())
+            {
+                Observe(o => o.PlaybackEnded(turnId, DateTimeOffset.Now, "cancelled"));
+                Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "partial", comment, "停止で中断", "cancelled"));
+            }
+            else Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "cancelled", null, "再生前に停止", "cancelled"));
             throw;
         }
         catch (Exception ex)
         {
             // 発話の失敗はログのみ。実況自体は成立しているので履歴には残す
-            _log($"[error] 発話に失敗: {ex.Message}");
+            _log($"[error] 発話に失敗: {ex.GetType().Name}");
+            CompleteFailedSpeech("failure", "合成または再生に失敗");
+        }
+
+        void CompleteFailedSpeech(string failureKind, string detail)
+        {
+            if (ClosePlayback())
+            {
+                Observe(o => o.PlaybackEnded(turnId, DateTimeOffset.Now, failureKind == "timeout" ? "cancelled" : "failed"));
+                Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "partial", comment, detail, failureKind));
+            }
+            else
+            {
+                Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, failureKind == "timeout" ? "timeout" : "failed",
+                    null, detail, failureKind));
+            }
         }
 
         return comment;

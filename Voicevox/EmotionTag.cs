@@ -11,6 +11,10 @@ public readonly record struct EmotionParseResult(string Emotion, string Text);
 /// </summary>
 public static partial class EmotionTagParser
 {
+    [GeneratedRegex(@"\[[a-zA-Z]+\]")]
+    private static partial Regex EmbeddedTags();
+    public static string StripTags(string text) => EmbeddedTags().Replace(text, "").Trim();
+
     // 先頭の "[tag]" (英字のみ)。前後の空白は許容し、続く空白ごと除去する。
     [GeneratedRegex(@"^\s*\[(?<tag>[a-zA-Z]+)\]\s*")]
     private static partial Regex LeadingTagRegex();

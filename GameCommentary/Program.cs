@@ -1,4 +1,5 @@
 using Medoz.AiTuber.Core;
+using Medoz.AiTuber.Core.Evaluation;
 using Medoz.GameCommentary;
 using Medoz.MultiLLMClient;
 using Medoz.Voicevox;
@@ -142,23 +143,34 @@ if (string.IsNullOrEmpty(config.LlmApiKey))
 }
 
 // ペルソナパッケージ (人格・声・追加禁止ワード) をロードする。不足があればここで fail fast
-PersonaPackage personaPackage;
+ActivityRuntime runtime;
 try
 {
-    personaPackage = PersonaPackage.Load(config.PersonaDir, "game_system.md");
+    runtime = ActivityRuntime.Load(config, "game_system.md");
 }
 catch (PersonaLoadException ex)
 {
     Console.WriteLine(ex.Message);
     return 1;
 }
-config = config.ApplyPersona(personaPackage.Manifest);
+config = runtime.Config;
+var personaPackage = runtime.Package;
 Console.WriteLine($"ペルソナ: {personaPackage.Manifest.Name} ({config.PersonaDir})");
 
 // キャラの表示名は persona.json の name (環境変数 CHARACTER_NAME で上書き可)
 string displayName = Environment.GetEnvironmentVariable("CHARACTER_NAME") is { Length: > 0 } name ? name : personaPackage.Manifest.Name;
 
-IChatClient chatClient = LLMClientFactory.CreateChatClient(config.LlmProvider, config.LlmApiKey, config.LlmModel);
+IChatClient chatClient = runtime.CreateChatClient();
+// 運用者が設定した単価・上限 (LLM_PRICE_* / LLM_BUDGET_*) があれば推定料金と上限アラート (通知のみ。docs/llm-budget.md)
+LlmBudgetSettings llmBudget;
+try { llmBudget = LlmBudgetSettings.FromEnvironment(config.LlmProvider, config.LlmModel); }
+catch (ArgumentException ex)
+{
+    Console.Error.WriteLine($"LLM の単価・予算設定が不正です: {ex.Message}");
+    return 1;
+}
+using var llmUsage = LlmUsageMeter.Attach(chatClient, llmBudget);
+llmUsage.BudgetAlert += alert => Console.Error.WriteLine(alert.Describe());
 Console.WriteLine($"LLM: {config.LlmProvider} ({config.LlmModel})");
 
 // ゲーム知識 (knowledge/<name>.md) を指定されていればシステムプロンプトに結合する。
@@ -167,7 +179,7 @@ string? gameKnowledge = string.IsNullOrEmpty(config.GameKnowledge) ? null : conf
 Persona persona;
 try
 {
-    persona = new Persona(chatClient, personaPackage, "game_system.md", gameKnowledge);
+    persona = runtime.CreatePersona(chatClient, gameKnowledge);
 }
 catch (PersonaLoadException ex)
 {
@@ -178,7 +190,7 @@ if (gameKnowledge is not null)
 {
     Console.WriteLine($"ゲーム知識: {gameKnowledge}");
 }
-var filter = new ModerationFilter(config.BannedWords);
+var filter = runtime.CreateFilter();
 
 // 対象ウィンドウを特定 (見つからなければ候補一覧付きで中止)
 IWindowCapture capture;
@@ -194,8 +206,22 @@ catch (Exception ex)
 }
 
 // 発話の準備 (--no-voice ならコンソール出力のみ)
+// ロック取得失敗・デバイス選択中止・依存生成失敗で早期 return しても WGC を解放する。
+using var captureScope = capture as IDisposable;
 ISpeaker speaker;
 VoicevoxSpeaker? voicevoxSpeaker = null;
+IDisposable? speechLock = null;
+if (!noVoice)
+{
+    // 音声出力は Live / Studio と同時に使わない (発話が重なるため)。プロセス間ロックで排他する
+    speechLock = SpeechResourceLock.TryAcquire(SpeechResourceLock.DefaultPath(config.DataDir), "GameCommentary CLI", out _);
+    if (speechLock is null)
+    {
+        Console.WriteLine("別のプロセス (Live / Studio / 別の実況) が音声出力を使用中です。そちらを停止してから起動してください。");
+        return 1;
+    }
+}
+using var speechLockScope = speechLock;
 if (noVoice)
 {
     speaker = new NullSpeaker();
@@ -211,11 +237,12 @@ else
     var voicevox = new VoicevoxClient(config.VoicevoxUrl);
     var audioPlayer = new AudioPlayer(resolvedDeviceName);
     Console.WriteLine($"出力デバイス: {audioPlayer.DeviceName}");
-    // Phase H: 感情タグ (character.md) を解釈して VOICEVOX スタイルを切り替える (Live と共通部品)
+    // 感情タグ (音声モード指示) を解釈して VOICEVOX スタイルを切り替える (Live と共通部品)
     var styleMap = new EmotionStyleMap(config.SpeakerId, config.EmotionStyleIds);
     voicevoxSpeaker = new VoicevoxSpeaker(voicevox, audioPlayer, config.SpeakerId, styleMap);
     speaker = voicevoxSpeaker;
 }
+using var speakerScope = voicevoxSpeaker;
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -224,8 +251,15 @@ Console.CancelKeyPress += (_, e) =>
     cts.Cancel();
 };
 
+var observationHeader = CommentaryObservation.CreateHeader(runtime, noVoice);
+bool record = args.Contains("--record") || Environment.GetEnvironmentVariable("SESSION_RECORD")?.Trim().ToLowerInvariant() is "1" or "true" or "on" or "yes";
+using var observation = new CommentaryObservation(observationHeader, record
+    ? Path.Combine(SessionRecordFile.SessionsDir(config.DataDir, personaPackage.Manifest.Slug), SessionRecordFile.FileNameFor(observationHeader)) : null);
+if (observation.RecordError is { } openError) Console.WriteLine(openError);
+if (speaker is not IPlaybackAwareSpeaker) Console.WriteLine("再生開始を観測できないため発話時刻・遅延は未確認です。");
 var loop = new CommentaryLoop(capture, persona, filter, speaker, config.CommentaryHistoryLimit, displayName,
-                              maxTokens: config.CommentaryMaxTokens);
+                              maxTokens: config.CommentaryMaxTokens, observer: observation);
+observation.State("Running", DateTimeOffset.Now);
 
 Console.WriteLine("=== ゲーム実況ループ開始 (Ctrl+Cで終了) ===");
 try
@@ -251,9 +285,12 @@ catch (OperationCanceledException)
 }
 finally
 {
-    voicevoxSpeaker?.Dispose();
-    (capture as IDisposable)?.Dispose(); // WGC は D3D デバイスを持つ
+    observation.State("Stopped", DateTimeOffset.Now);
+    var measured = observation.Metrics();
+    Console.WriteLine($"観測値: 初回再生 {measured.FirstSpeechSec?.ToString("0.0") ?? "未確認"}秒 / キャプチャ開始→再生開始 中央 {measured.ResponseLatency.P50?.ToString("0.0") ?? "未確認"}秒 / 観測窓からの省略 {measured.DroppedEvents}件");
+    if (observation.RecordError is { } recordError) Console.WriteLine(recordError);
     Console.WriteLine("ゲーム実況ループ終了");
+    Console.WriteLine(FormatLlmUsage(llmUsage.Snapshot()));
 }
 
 return 0;
@@ -308,3 +345,10 @@ static string? ResolveOutputDevice(string configuredFragment, bool forceSelect)
     }
     return names[number - 1];
 }
+
+// トークン使用量の表示 (料金は運用者が単価を設定したときだけ推定)
+static string FormatLlmUsage(LlmUsageTotals usage) => !usage.Supported
+    ? "トークン使用量: 不明 (使用量を通知しないクライアント)"
+    : $"トークン使用量 (プロバイダ報告値): 入力 {usage.InputTokens} (キャッシュ {usage.CachedInputTokens}) / 出力 {usage.OutputTokens}" +
+      $" / 応答 {usage.Responses}件 (使用量なし {usage.ResponsesWithoutUsage}件 / 途中終了 {usage.IncompleteStreams}件)" +
+      (usage.Cost is { } cost && cost.Describe() is { Length: > 0 } costText ? $" / {costText}" : "");

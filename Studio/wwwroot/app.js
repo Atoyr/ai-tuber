@@ -23,14 +23,42 @@ function formatTime(iso) {
   return `${hh}:${mm}`;
 }
 
+/* 操作トークン。状態を変える要求 (POST/PUT) には必須 (別サイトからの操作を防ぐ)。
+ * 同一オリジンの GET /api/session でだけ取得できる。Studio を再起動すると変わるので、403 なら取り直して1回だけ再試行する */
+let sessionToken = null;
+let sessionTokenHeader = "X-Studio-Token";
+
+async function loadSessionToken() {
+  try {
+    const res = await fetch("/api/session", { cache: "no-store" });
+    if (!res.ok) return false;
+    const data = await res.json();
+    sessionToken = data.token;
+    if (data.header) sessionTokenHeader = data.header;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function sendRequest(method, path, body) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (method !== "GET" && sessionToken) headers[sessionTokenHeader] = sessionToken;
+  return fetch(path, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+}
+
 /* fetch ラッパー。失敗はログ欄に出しつつ null を返す(UI を止めない) */
 async function apiRequest(method, path, body) {
   try {
-    const res = await fetch(path, {
-      method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    let res = await sendRequest(method, path, body);
+    if (res.status === 403 && method !== "GET" && await loadSessionToken()) {
+      res = await sendRequest(method, path, body);
+    }
     let data = null;
     try {
       data = await res.json();
@@ -85,8 +113,11 @@ const LOG_LABELS = {
   reply: "発話",
   skip: "skip",
   freetalk: "フリートーク",
-  note: "配信メモ",
+  note: "配信メモ候補 (承認待ち)",
   commentary: "実況",
+  topic: "話題",
+  turn: "ターン",
+  avatar: "表情",
   "log-info": "info",
   "log-error": "error",
 };
@@ -102,6 +133,12 @@ function describeLogPayload(kind, payload) {
       return payload.text || "";
     case "skip":
       return payload.reason || "";
+    case "topic":
+      return `${payload.kind}: ${payload.reason || ""}`;
+    case "turn":
+      return `${payload.turnId} ${payload.kind} → ${payload.status}${payload.detail ? ` (${payload.detail})` : ""}`;
+    case "avatar":
+      return `${payload.adapter}: ${payload.state} - ${payload.detail || ""}`;
     case "freetalk":
       return "(自動フリートーク)";
     case "note":
@@ -176,6 +213,17 @@ const badgeCommentary = qs("badge-commentary");
 const personaNameEl = qs("persona-name");
 const liveInfoEl = qs("live-info");
 const commentaryInfoEl = qs("commentary-info");
+const badgeUnified = qs("badge-unified");
+const unifiedInfoEl = qs("unified-info");
+const unifiedAvatarInfoEl = qs("unified-avatar-info");
+const unifiedSourceSelect = qs("unified-source");
+const unifiedTargetRow = qs("unified-target-row");
+const unifiedTargetInput = qs("unified-target");
+const unifiedWindowSelect = qs("unified-window");
+const unifiedGameInput = qs("unified-game");
+const unifiedAvatarCheckbox = qs("unified-avatar");
+const unifiedStartBtn = qs("unified-start-btn");
+const unifiedStopBtn = qs("unified-stop-btn");
 
 const voicevoxStartBtn = qs("voicevox-start-btn");
 const voicevoxStopBtn = qs("voicevox-stop-btn");
@@ -227,7 +275,8 @@ function applyStatus(status) {
 
   const liveBusy = live.state === "Starting" || live.state === "Stopping";
   liveStartBtn.disabled = liveBusy || live.state === "Running";
-  liveStopBtn.disabled = liveBusy || !live.state || live.state === "Stopped" || live.state === "Faulted";
+  // Faulted でも停止 (資源の解放) はできるようにする。停止後に再開始できる
+  liveStopBtn.disabled = liveBusy || !live.state || live.state === "Stopped";
 
   if (live.persona) {
     personaNameEl.textContent = live.persona;
@@ -236,16 +285,128 @@ function applyStatus(status) {
   const infoParts = [];
   if (live.source) infoParts.push(`ソース: ${live.source}`);
   if (live.startedAt) infoParts.push(`開始: ${formatTime(live.startedAt)}`);
+  if (live.speechMode === "lowLatency") {
+    infoParts.push("発話: 低遅延 (⚠ 文ごとに即発話。流れた音声は撤回できません)");
+  } else if (live.speechMode) {
+    infoParts.push("発話: 安全優先 (全文審査後)");
+  }
+  if (live.droppedComments > 0) infoParts.push(`破棄コメント: ${live.droppedComments}件`);
+  const liveUsage = formatUsage(live.llmUsage);
+  if (liveUsage) infoParts.push(liveUsage);
+  if (status.events && status.events.dropped > 0) infoParts.push(`ログ破棄: ${status.events.dropped}件`);
   liveInfoEl.textContent = infoParts.join(" / ");
 
   const commentaryBusy = commentary.state === "Starting" || commentary.state === "Stopping";
   commentaryStartBtn.disabled = commentaryBusy || commentary.state === "Running";
-  commentaryStopBtn.disabled = commentaryBusy || commentary.state !== "Running";
+  commentaryStopBtn.disabled = commentaryBusy || (commentary.state !== "Running" && commentary.state !== "Faulted");
 
   const commentaryParts = [];
   if (commentary.window) commentaryParts.push(`対象: ${commentary.window}`);
   if (commentary.startedAt) commentaryParts.push(`開始: ${formatTime(commentary.startedAt)}`);
+  const commentaryUsage = formatUsage(commentary.llmUsage);
+  if (commentaryUsage) commentaryParts.push(commentaryUsage);
   commentaryInfoEl.textContent = commentaryParts.join(" / ");
+
+  if (status.unified) {
+    applyUnifiedStatus(status.unified);
+  }
+  if (status.observability) {
+    applyObservability(qs("observability-live"), "配信", status.observability.live);
+    applyObservability(qs("observability-unified"), "統合", status.observability.unified);
+    applyObservability(qs("observability-commentary"), "実況", status.observability.commentary);
+  }
+}
+
+// 運用状態 (TODO.md 第5段階)。値はサーバ側で伏せ字・集計済み。表示は textContent のみ
+function formatSec(value) {
+  return value === null || value === undefined ? "-" : `${Number(value).toFixed(1)}秒`;
+}
+
+function applyObservability(el, label, obs) {
+  if (!el) return;
+  if (!obs) {
+    el.textContent = `${label}: 観測なし`;
+    return;
+  }
+  const basis = obs.latencyBasis === "firstAudio" ? "選択→再生開始" : "選択→発話終了";
+  const parts = [
+    `${label}: 経過 ${formatSec(obs.durationSec)}`,
+    `初回発話 ${formatSec(obs.firstSpeechSec)}`,
+    `遅延(${basis}) 中央 ${formatSec(obs.latencyP50Sec)} / 95% ${formatSec(obs.latencyP95Sec)} (${obs.latencyCount}件)`,
+    `最長沈黙 ${formatSec(obs.longestSilenceSec)} (長い沈黙 ${obs.silences}回)`,
+    `ターン ${obs.turns} / 繰り返し候補 ${obs.repetitions}`,
+    `審査不許可 ${obs.moderationRejects} / 期限切れ ${obs.timeouts} / 失敗 ${obs.failures} / 警告 ${obs.warnings} / エラー ${obs.errors}`,
+  ];
+    if (obs.droppedEvents > 0) parts.unshift(`直近の観測値のみ (古い${obs.droppedEvents}イベントを省略)。全配信の合計ではありません`);
+  const discarded = obs.commentsDiscarded ? Object.entries(obs.commentsDiscarded).map(([k, v]) => `${k}:${v}`).join(" ") : "";
+  parts.push(`拾ったコメント ${obs.commentsPicked}件${discarded ? ` / 破棄 ${discarded}` : ""}`);
+  if (obs.lastIncident) parts.push(`直近の事象: ${formatTime(obs.lastIncident.at)} ${obs.lastIncident.category} ${obs.lastIncident.detail || ""}`);
+  parts.push(obs.recording ? `記録中: ${obs.recordFile}` : obs.recordError ? `記録エラー: ${obs.recordError}` : "記録: なし (メモリ上のみ)");
+  el.textContent = parts.join(" / ");
+}
+
+const AVATAR_LABELS = {
+  Disabled: "無効",
+  Connecting: "接続確認中",
+  Active: "連携中",
+  Unsupported: "非対応 (neutral 固定)",
+  Error: "エラー (音声は継続)",
+};
+
+// トークン使用量 (プロバイダ報告値の累計)。非対応クライアントは「0」ではなく「不明」と出す
+function formatUsage(usage) {
+  if (!usage) return "";
+  if (!usage.supported) return "トークン: 不明 (使用量を通知しないクライアント)";
+  let text = `トークン 入力 ${usage.inputTokens} / 出力 ${usage.outputTokens}`;
+  if (usage.cachedInputTokens > 0) text += ` (キャッシュ ${usage.cachedInputTokens})`;
+  if (usage.responsesWithoutUsage > 0) text += ` / 使用量なし応答 ${usage.responsesWithoutUsage}件`;
+  if (usage.incompleteStreams > 0) text += ` / 途中終了 ${usage.incompleteStreams}件 (途中までの値)`;
+  const budget = usage.budget;
+  if (budget) {
+    if (budget.estimatedCost !== null && budget.estimatedCost !== undefined) {
+      text += ` / 推定料金 ${budget.estimatedCost} ${budget.currency}${budget.lowerBound ? " 以上" : ""} (運用者設定の単価)`;
+      if (budget.costLimit) text += ` / 上限 ${budget.costLimit}`;
+    }
+    if (budget.tokenLimit) text += ` / トークン上限 ${budget.tokenLimit}`;
+    const level = budget.costLevel === "Exceeded" || budget.tokenLevel === "Exceeded" ? "⚠ 上限超過"
+      : budget.costLevel === "Warning" || budget.tokenLevel === "Warning" ? "⚠ 上限に接近" : "";
+    if (level) text += ` / ${level} (自動停止しません)`;
+  }
+  return text;
+}
+
+function applyUnifiedStatus(unified) {
+  setBadge(badgeUnified, "統合", unified.state);
+  const busy = unified.state === "Starting" || unified.state === "Stopping";
+  unifiedStartBtn.disabled = busy || unified.state === "Running";
+  unifiedStopBtn.disabled = busy || !unified.state || unified.state === "Stopped";
+
+  // state イベント (状態だけ) では詳細を消さない
+  if (!("turns" in unified)) return;
+  const parts = [];
+  if (unified.source) parts.push(`ソース: ${unified.source}`);
+  parts.push(unified.farm ? "牧場・ローカル AI" : unified.window ? `画面: ${unified.window}` : "画面: なし");
+  if (unified.startedAt) parts.push(`開始: ${formatTime(unified.startedAt)}`);
+  if (unified.screenStatus) parts.push(unified.screenStatus);
+  if (unified.state === "Running") {
+    parts.push(`待ち ${unified.pendingComments}件 / 期限切れ ${unified.expiredComments}件 / 重複 ${unified.duplicateComments}件 / 破棄 ${unified.droppedComments}件`);
+    parts.push(`ターン ${unified.turns} / LLM ${unified.llmCalls}回`);
+    const errors = unified.llmErrors ? Object.entries(unified.llmErrors).map(([k, v]) => `${k}:${v}`).join(" ") : "";
+    if (errors) parts.push(`LLM 失敗 ${errors}`);
+  }
+  const unifiedUsage = formatUsage(unified.llmUsage);
+  if (unifiedUsage) parts.push(unifiedUsage);
+  unifiedInfoEl.textContent = parts.join(" / ");
+  applyAvatarStatus(unified.avatar);
+}
+
+function applyAvatarStatus(avatar) {
+  if (!avatar) {
+    unifiedAvatarInfoEl.textContent = "";
+    return;
+  }
+  unifiedAvatarInfoEl.textContent =
+    `表情連携 (${avatar.adapter}): ${AVATAR_LABELS[avatar.state] || avatar.state} - ${avatar.detail || ""}`;
 }
 
 async function refreshStatus() {
@@ -282,18 +443,31 @@ purupuruStopBtn.addEventListener("click", async () => {
 });
 
 /* 配信画面 (OBS ブラウザソース用) の URL をクリップボードへ */
-const overlayCopyBtn = qs("overlay-copy-btn");
-overlayCopyBtn.addEventListener("click", async () => {
-  const url = new URL("/overlay", location.origin).toString();
+function bindOverlayCopy(buttonId, linkId) {
+  const button = qs(buttonId);
+  button.addEventListener("click", async () => {
+    const url = qs(linkId).href;
+    try {
+      await navigator.clipboard.writeText(url);
+      button.textContent = "コピーしました";
+    } catch {
+      button.textContent = url;
+    }
+    setTimeout(() => { button.textContent = "URLをコピー"; }, 2000);
+  });
+}
+bindOverlayCopy("overlay-copy-btn", "overlay-link");
+bindOverlayCopy("game-talk-copy-btn", "game-talk-link");
+bindOverlayCopy("farm-copy-btn", "farm-link");
+const potofuLive2dCopyBtn = qs("potofu-live2d-copy-btn");
+potofuLive2dCopyBtn.addEventListener("click", async () => {
+  const url = new URL("/avatar/live2d?obs=1", location.origin).toString();
   try {
     await navigator.clipboard.writeText(url);
-    overlayCopyBtn.textContent = "コピーしました";
-  } catch (_) {
-    overlayCopyBtn.textContent = url; // クリップボードが使えない場合は URL を出す
+    potofuLive2dCopyBtn.textContent = "コピーしました";
+  } catch {
+    potofuLive2dCopyBtn.textContent = url;
   }
-  setTimeout(() => {
-    overlayCopyBtn.textContent = "URLをコピー";
-  }, 2000);
 });
 
 /* ==========================================================================
@@ -345,9 +519,50 @@ async function loadWindows() {
   if (previous && windows.includes(previous)) {
     commentaryWindowSelect.value = previous;
   }
+  fillUnifiedWindows(windows);
 }
 
 windowsRefreshBtn.addEventListener("click", loadWindows);
+
+/* ==========================================================================
+ * 統合セッション (コメント + 画面)
+ * ========================================================================== */
+
+function fillUnifiedWindows(windows) {
+  const previous = unifiedWindowSelect.value;
+  unifiedWindowSelect.textContent = "";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "(画面なし・コメントのみ)";
+  unifiedWindowSelect.appendChild(none);
+  for (const title of windows) {
+    const opt = document.createElement("option");
+    opt.value = title;
+    opt.textContent = title;
+    unifiedWindowSelect.appendChild(opt);
+  }
+  unifiedWindowSelect.value = previous && windows.includes(previous) ? previous : "";
+}
+
+function updateUnifiedTargetVisibility() {
+  unifiedTargetRow.classList.toggle("hidden", unifiedSourceSelect.value === "manual");
+}
+unifiedSourceSelect.addEventListener("change", updateUnifiedTargetVisibility);
+updateUnifiedTargetVisibility();
+
+unifiedStartBtn.addEventListener("click", async () => {
+  const body = { source: unifiedSourceSelect.value, avatar: unifiedAvatarCheckbox.checked };
+  if (body.source !== "manual" && unifiedTargetInput.value.trim()) body.target = unifiedTargetInput.value.trim();
+  if (unifiedWindowSelect.value) body.window = unifiedWindowSelect.value;
+  if (unifiedGameInput.value.trim()) body.game = unifiedGameInput.value.trim();
+  await api.post("/api/unified/start", body);
+  refreshStatus();
+});
+
+unifiedStopBtn.addEventListener("click", async () => {
+  await api.post("/api/unified/stop");
+  refreshStatus();
+});
 
 commentaryStartBtn.addEventListener("click", async () => {
   const window = commentaryWindowSelect.value;
@@ -439,6 +654,9 @@ function wireSettingInput(input, group, key) {
     const res = await api.put("/api/settings", body);
     if (res.ok) {
       lastKnownValue = newValue;
+      const current = await api.get("/api/settings");
+      if (current.ok) renderOrigins(current.data.origins);
+      if (key === "personaDir") await refreshAvatar();
     } else {
       writeInputValue(input, lastKnownValue);
     }
@@ -472,6 +690,35 @@ function renderSecrets(secrets) {
   }
 }
 
+function renderOrigins(origins) {
+  const list = qs("setting-origins");
+  list.replaceChildren();
+  for (const [name, source] of Object.entries(origins || {})) {
+    const input = settingInputs[name] || nextSessionInputs[name];
+    const label = input?.labels?.[0]?.textContent || ({source:"コメント取得元", target:"取得対象"})[name] || name;
+    const row = document.createElement("div");
+    row.className = "app-row";
+    row.textContent = label + "　" + source;
+    if (source === "studio.json") {
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.className = "btn";
+      reset.textContent = "上書きを解除";
+      reset.dataset.reset = name;
+      reset.onclick = async () => {
+        const result = await apiRequest("DELETE", "/api/settings/" + encodeURIComponent(name));
+        if (result.ok) {
+          await loadSettings();
+          await loadDevices();
+          await refreshAvatar();
+        }
+      };
+      row.append(reset);
+    }
+    list.append(row);
+  }
+}
+
 async function loadSettings() {
   const res = await api.get("/api/settings");
   if (!res.ok || !res.data) return;
@@ -498,6 +745,7 @@ async function loadSettings() {
       liveTargetInput.value = nextSession.target;
     }
   }
+  renderOrigins(res.data.origins);
   renderSecrets(secrets);
 }
 
@@ -565,6 +813,9 @@ function connectEvents() {
   bind("freetalk", "freetalk");
   bind("note", "note");
   bind("commentary", "commentary");
+  bind("topic", "topic");
+  bind("turn", "turn");
+  bind("avatar", "avatar", applyAvatarStatus);
 
   source.addEventListener("log", (ev) => {
     let payload;
@@ -585,6 +836,7 @@ function connectEvents() {
         purupuru: { state: payload.purupuru },
         live: { state: payload.live },
         commentary: { state: payload.commentary },
+        unified: { state: payload.unified },
       });
     } catch (_) {
       /* ignore */
@@ -598,13 +850,30 @@ function connectEvents() {
  * 初期化
  * ========================================================================== */
 
+async function refreshAvatar() {
+  const result = await api.get("/api/overlay/config");
+  const ready = value => value ? "準備完了" : "未設定";
+  if (result.ok && result.data) {
+    const {sdkReady, modelReady, pngReady} = result.data;
+    qs("avatar-readiness").textContent = "SDK " + ready(sdkReady) + " ／ Live2D " + ready(modelReady) + " ／ PNG " + ready(pngReady);
+  }
+}
+
 async function init() {
   setConnectionState(false);
+  await loadSessionToken();
   await refreshStatus();
   await loadSettings();
+  await refreshAvatar();
   await loadDevices();
   await loadWindows();
   connectEvents();
+  // 実行中は運用状態 (観測値) を定期更新する。停止中・非表示のタブでは問い合わせない
+  setInterval(() => {
+    if (document.hidden) return;
+    const running = [badgeLive, badgeUnified, badgeCommentary].some((b) => b && /state-(running|starting|stopping)/.test(b.className));
+    if (running) refreshStatus();
+  }, 5000);
 }
 
 init();

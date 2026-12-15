@@ -12,6 +12,7 @@ internal sealed class FakeChatClient : IChatClient
     private readonly Queue<string> _replies;
     private string _last = "";
 
+    public string? LastSystem { get; private set; }
     public int CallCount { get; private set; }
 
     /// <summary>直近の GenerateAsync に渡されたメッセージ列(履歴の組み立て検証用)</summary>
@@ -26,6 +27,7 @@ internal sealed class FakeChatClient : IChatClient
                                       int maxTokens = 300, CancellationToken ct = default)
     {
         CallCount++;
+        LastSystem = system;
         LastMessages = messages.ToList();
         if (_replies.Count > 0)
         {

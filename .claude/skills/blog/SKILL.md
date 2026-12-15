@@ -12,19 +12,20 @@ BlogBot(全自動生成)の Claude Code 版で、同じ契約・同じ原則に�
   docs/blog-architecture.md(BlogBot と共通。破壊的変更禁止)
 - **push は外部公開**。ドラフトはまず全文を見せ、ユーザーが明示的に承認したものだけ
   commit & push する(dry-run 原則)
-- 記事の人格・文体はペルソナの `character.md` + `blog_system.md` に従う。スキル側で口調を作らない
+- 記事の人格・文体はペルソナの `soul.md` + `blog_system.md` に従う。スキル側で口調を作らない
 
 ## 対象の解決
 
 1. **ペルソナ**: 環境変数 `PERSONA_DIR`(PowerShell: `$env:PERSONA_DIR`)。未設定なら `personas/default`。
    本番人格「ぽとふ」は sibling の `../ai-tuber-potofu`。ユーザーが「ぽとふ」と言ったら
    PERSONA_DIR 未設定でもそちらを対象にする(どちらを対象にしたか必ず宣言する)。
-   読むもの: `persona.json`(name / slug / bannedWords)、`character.md`、`blog_system.md`
+   読むもの: `persona.json`(name / slug / bannedWords)、`soul.md`、`blog_system.md`
+   soul.md がなければ schema v1 の互換用 character.md を警告して参照する。両方あれば soul.md のみ。人格ファイルを自動変更しない。
    (blog_system.md が無いペルソナならその旨を伝えて中断)
 2. **ブログリポジトリ**: 環境変数 `BLOG_REPO_PATH`。未設定なら sibling の `../ai-tuber-blogs`。
    `content/posts/` が無ければ場所をユーザーに確認する
 3. **コンテキスト**(あれば読む。話題の種と重複回避に使う):
-   - `data/<slug>/memory.json` — `stream_notes`(直近の配信メモ)/ `recent_tweets` / `recent_posts`
+   - 公開履歴とブログ用に承認された記憶だけを参照する。旧 JSON を参照・編集しない。
    - `content/posts/` の既存記事タイトル(直近10件程度。同テーマ・同タイトルの繰り返しを避ける)
 
 ## 使い方(引数)
@@ -63,16 +64,11 @@ BlogBot(全自動生成)の Claude Code 版で、同じ契約・同じ原則に�
 
 1. frontmatter 込みの**完成形 markdown 全文**とファイル名を見せ、「この内容で公開してよいか」を確認する。
    承認されるまで push しない(「いい感じにして」「任せる」だけでは公開しない)
-2. 承認後、ブログリポジトリで GitBlogPublisher と同じ手順を実行:
-   `git pull --ff-only` → `content/posts/` にファイル書き込み(同名が既にあれば上書きせず `-2` 連番)→
-   `git add` → `git commit -m "post: <title>"` → `git push`
-3. push 後、公開URL(`https://atoyr.github.io/ai-tuber-blogs/`。GitHub Actions のビルドで数分後に反映)を伝える
-4. `data/<slug>/memory.json` の `recent_posts` 先頭に `{"date": "yyyy-MM-dd HH:mm", "title": "<title>"}` を
-   追加する(最大10件、超えた分は末尾から削除。SharedMemory と同じ形式)。
-   これで BlogBot(自動生成)側が同じテーマ・タイトルを繰り返さなくなる
+2. 本番は [公開と復旧](../../../design.md#公開と復旧) の送信先照合・予約・公開履歴の反映を守る。承認済み原稿をそのまま送れる経路がない場合は下書きに留める。自動生成の再実行や直接 push で置き換えない。
+3. 成否不明なら再送せず、実際の公開先とログを照合する。
 
 ## やらないこと
 
 - 承認前の push・ai-tuber-blogs の記事以外(デザイン・設定・過去記事)の変更
-- `character.md` や `blog_system.md` の書き換え(人格を直したくなったら `/persona` へ)
+- `soul.md` や `blog_system.md` の書き換え(人格を直したくなったら `/persona` へ)
 - 過去記事の削除・改稿(頼まれた場合も「公開済み記事の変更」であることを確認してから)

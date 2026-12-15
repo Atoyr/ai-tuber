@@ -14,7 +14,7 @@ public static class PersonaInspector
 
     /// <summary>ペルソナパッケージのモード別プロンプト (使うモードの分だけあればよい)。</summary>
     private static readonly string[] ModeFiles =
-        ["live_system.md", "tweet_system.md", "game_system.md", "blog_system.md"];
+        ["live_system.md", "tweet_system.md", "game_system.md", "blog_system.md", "reflect_system.md", "interview_system.md"];
 
     /// <summary>
     /// PERSONA_DIR の値を実行時と同じ基準で絶対パスにする。
@@ -39,7 +39,7 @@ public static class PersonaInspector
     {
         try
         {
-            summary = Describe(PersonaPackage.Load(resolvedDir));
+            summary = Describe(PersonaPackage.Load(resolvedDir, onWarning: _ => { }));
             return true;
         }
         catch (PersonaLoadException ex)
@@ -57,12 +57,13 @@ public static class PersonaInspector
         {
             $"名前: {manifest.Name} (slug: {manifest.Slug})",
             $"場所: {Path.GetFullPath(package.DirectoryPath)}",
+            $"人格の正本: {package.SoulFileName}",
             $"話者ID: {manifest.Voice!.SpeakerId} / 感情スタイル: {DescribeEmotionStyles(manifest.Voice.EmotionStyles)}",
             $"追加禁止ワード: {manifest.BannedWords?.Count ?? 0} 件",
             $"モード: {DescribeModes(package.DirectoryPath)}",
             $"知識 (knowledge/): {DescribeKnowledge(package)}",
         };
-        return string.Join(Environment.NewLine, lines);
+        return string.Join(Environment.NewLine, lines.Concat(package.Warnings.Select(w => "警告: " + w)));
     }
 
     private static string DescribeEmotionStyles(IReadOnlyDictionary<string, int>? styles)

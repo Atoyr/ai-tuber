@@ -1,5 +1,7 @@
 # ブログ機能 アーキテクチャ設計
 
+現在の公開条件は [公開と復旧](../design.md#公開と復旧) に従う。既定はプレビュー。本番では生成前と push 前に Git の状態と宛先を照合し、結果が不明な場合は次の公開を止める。旧 JSON を直接更新しない。
+
 キャラクター「ぽとふ」のブログを GitHub Pages で公開する。
 サイト本体は別リポジトリ [Atoyr/ai-tuber-blogs](https://github.com/Atoyr/ai-tuber-blogs)、
 記事の生成・push は本リポジトリの `BlogBot/` が担う。
@@ -103,7 +105,7 @@ TwitterBot と同じ構造で作る。プロジェクト `BlogBot/`(名前空間
 
 ```
 コンテキスト組立(日時・直近の配信メモ・直近ツイート・直近ブログ記事タイトル)
-  → Persona(character.md + blog_system.md) で生成
+  → Persona(soul.md + blog_system.md) で生成
   → JSONパース {"title","slug","description","kind","tags","body"}
   → 検証(下表)。失敗したら再生成(最大3回)、全滅ならスキップ
   → frontmatter + 本文の markdown を組み立て
@@ -148,12 +150,11 @@ public interface IBlogPublisher
 
 ### プロンプト
 
-`prompts/blog_system.md` を新規追加(人格は従来どおり `character.md` を結合)。
+`prompts/blog_system.md` を新規追加(人格は従来どおり `soul.md` を結合)。
 指示内容: 生活感の出し方は tweet_system.md と同方針、本文は 400〜800字目安で
 「今日あったこと」を1テーマ掘り下げる、見出し(##)は0〜2個、実在の固有名詞はぼかす、
 直近ツイート・配信メモと矛盾させない、JSONのみ出力。
 
-### memory.json への追加
+### 記事の公開履歴
 
-`MemoryData` に `RecentPosts`(直近記事のタイトル+日付、最大10件)を追加。
-既存フィールドは変更しない(後方互換)。
+公開確定後に記事タイトルと日付を SQLite へ反映し、`MemoryData.RecentPosts` として直近10件を参照する。プレビューは履歴に追加しない。成功後に反映が中断した場合は [公開と復旧](../design.md#公開と復旧) に従って照合する。

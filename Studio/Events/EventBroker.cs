@@ -7,6 +7,9 @@ namespace Medoz.Studio.Events;
 /// - イベントはメモリ上のリングバッファ (最大 <see cref="Capacity"/> 件) に蓄積する
 /// - 新規購読者には接続直後にリプレイしてから追記配信する (ページをリロードしてもログが消えない)
 /// - 複数クライアント同時接続に対応。切断した購読者は綺麗に外れる
+/// - 購読者ごとの未送信キューは上限付き (<see cref="SubscriberQueueCapacity"/>)。遅い購読者の分は
+///   古いものから破棄して <see cref="DroppedCount"/> に数える (配信ループ・他の購読者を巻き込まない)
+/// - 同時購読数にも上限 (<see cref="MaxSubscribers"/>) を設ける
 /// リングバッファのロジック自体をユニットテスト対象にする。
 /// </summary>
 public sealed class EventBroker
@@ -14,11 +17,52 @@ public sealed class EventBroker
     /// <summary>リングバッファの最大保持件数。</summary>
     public const int DefaultCapacity = 200;
 
+    /// <summary>購読者1人あたりの未送信イベントの上限。</summary>
+    public const int SubscriberQueueCapacity = 500;
+
+    /// <summary>同時購読数の上限。</summary>
+    public const int MaxSubscribers = 16;
+
+    private long _dropped;
+    private long _levelSequence;
+    private (string Id, int Segment)? _speech;
+
+    public void PublishLevel(float level)
+    {
+        lock (_lock)
+        {
+            PublishTransient(new SseEvent("audio-level", System.Text.Json.JsonSerializer.Serialize(new
+            {
+                level, sequence = ++_levelSequence, at = DateTimeOffset.UtcNow,
+                utteranceId = _speech?.Id, segment = _speech?.Segment
+            })));
+        }
+    }
+
     private readonly object _lock = new();
     private readonly Queue<SseEvent> _buffer = new();
-    private readonly List<Channel<SseEvent>> _subscribers = new();
+    private readonly List<Subscriber> _subscribers = new();
+
+    private sealed class Subscriber(Channel<SseEvent> control)
+    {
+        public Channel<SseEvent> Control { get; } = control;
+        public Channel<bool> Ready { get; } = Channel.CreateBounded<bool>(1);
+        public SseEvent? Level;
+    }
 
     public int Capacity { get; }
+
+    /// <summary>遅い購読者のキュー上限超過で破棄したイベントの累計。</summary>
+    public long DroppedCount => Interlocked.Read(ref _dropped);
+
+    /// <summary>現在の購読者数。</summary>
+    public int SubscriberCount
+    {
+        get { lock (_lock) { return _subscribers.Count; } }
+    }
+
+    /// <summary>新しい購読を受け付けられるか (上限未満か)。</summary>
+    public bool CanSubscribe => SubscriberCount < MaxSubscribers;
 
     public EventBroker(int capacity = DefaultCapacity)
     {
@@ -42,9 +86,11 @@ public sealed class EventBroker
     public void Publish(SseEvent sseEvent)
     {
         ArgumentNullException.ThrowIfNull(sseEvent);
-        Channel<SseEvent>[] targets;
+        Subscriber[] targets;
         lock (_lock)
         {
+            if (sseEvent.Name == "subtitle") _speech = sseEvent.Speech;
+            if (sseEvent.Name == "subtitle-end" && sseEvent.Speech == _speech) _speech = null;
             _buffer.Enqueue(sseEvent);
             while (_buffer.Count > Capacity)
             {
@@ -54,8 +100,22 @@ public sealed class EventBroker
         }
         foreach (var channel in targets)
         {
-            // Unbounded チャネルなので TryWrite は完了済みでない限り成功する
-            channel.Writer.TryWrite(sseEvent);
+            // 上限付き (DropOldest) なので TryWrite はブロックしない。溢れた分は itemDropped で数える
+            channel.Control.Writer.TryWrite(sseEvent);
+            channel.Ready.Writer.TryWrite(true);
+        }
+    }
+
+    /// <summary>短命の音量イベントは履歴に保存せず、現在の購読者だけに送る。</summary>
+    public void PublishTransient(SseEvent sseEvent)
+    {
+        ArgumentNullException.ThrowIfNull(sseEvent);
+        Subscriber[] targets;
+        lock (_lock) { targets = _subscribers.ToArray(); }
+        foreach (var channel in targets)
+        {
+            Interlocked.Exchange(ref channel.Level, sseEvent);
+            channel.Ready.Writer.TryWrite(true);
         }
     }
 
@@ -68,18 +128,30 @@ public sealed class EventBroker
     /// </param>
     public async IAsyncEnumerable<SseEvent> SubscribeAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct,
-        bool replay = true)
+        bool replay = true, Func<Task>? onSubscribed = null)
     {
-        var channel = Channel.CreateUnbounded<SseEvent>();
+        var channel = Channel.CreateBounded<SseEvent>(
+            new BoundedChannelOptions(SubscriberQueueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+            },
+            _ => Interlocked.Increment(ref _dropped));
+        var subscriber = new Subscriber(channel);
         SseEvent[] replayed;
         lock (_lock)
         {
+            if (_subscribers.Count >= MaxSubscribers)
+            {
+                throw new InvalidOperationException($"SSE の同時接続数が上限 ({MaxSubscribers}) に達しています。");
+            }
             replayed = replay ? _buffer.ToArray() : [];
-            _subscribers.Add(channel);
+            _subscribers.Add(subscriber);
         }
 
         try
         {
+            if (onSubscribed is not null) await onSubscribed();
             foreach (var buffered in replayed)
             {
                 yield return buffered;
@@ -89,7 +161,7 @@ public sealed class EventBroker
                 bool hasMore;
                 try
                 {
-                    hasMore = await channel.Reader.WaitToReadAsync(ct);
+                    hasMore = await subscriber.Ready.Reader.ReadAsync(ct);
                 }
                 catch (OperationCanceledException)
                 {
@@ -104,13 +176,14 @@ public sealed class EventBroker
                 {
                     yield return sseEvent;
                 }
+                if (Interlocked.Exchange(ref subscriber.Level, null) is { } latest) yield return latest;
             }
         }
         finally
         {
             lock (_lock)
             {
-                _subscribers.Remove(channel);
+                _subscribers.Remove(subscriber);
             }
             channel.Writer.TryComplete();
         }

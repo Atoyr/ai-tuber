@@ -2,7 +2,7 @@ namespace Medoz.Reflect;
 
 /// <summary>
 /// 生成した人格提案 Markdown の出力先。
-/// このツールは character.md を書き換えず、提案を人間のレビュー用に出すだけ
+/// このツールは soul.md を書き換えず、提案を人間のレビュー用に出すだけ
 /// (「AIが提案し、人間が採用する」= dry-run 原則そのもの)。
 /// </summary>
 public interface IProposalWriter
@@ -25,7 +25,21 @@ public sealed class FileProposalWriter : IProposalWriter
     {
         Directory.CreateDirectory(_directory);
         string path = Path.Combine(_directory, now.ToString("yyyyMMdd-HHmmss") + ".md");
-        File.WriteAllText(path, markdown);
+        FileStream stream;
+        for (int suffix = 1; ; suffix++)
+        {
+            try
+            {
+                stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                break;
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                path = Path.Combine(_directory, $"{now:yyyyMMdd-HHmmss}-{suffix}.md");
+            }
+        }
+        using (stream)
+        using (var writer = new StreamWriter(stream)) writer.Write(markdown);
         return path;
     }
 }

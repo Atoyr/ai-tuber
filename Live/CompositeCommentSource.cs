@@ -5,7 +5,7 @@ namespace Medoz.Live;
 /// Studio では「選択したプラットフォームソース + <see cref="ManualCommentSource"/>」の合成で起動し、
 /// 配信中にテストコメントを差し込めるようにする。Start / Drain / Dispose を各ソースへ委譲する。
 /// </summary>
-public sealed class CompositeCommentSource : ICommentSource
+public sealed class CompositeCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics
 {
     private readonly IReadOnlyList<ICommentSource> _sources;
 
@@ -16,6 +16,19 @@ public sealed class CompositeCommentSource : ICommentSource
             throw new ArgumentNullException(nameof(sources));
         }
         _sources = sources.ToArray();
+        foreach (var diagnostics in _sources.OfType<ICommentSourceDiagnostics>())
+        {
+            diagnostics.Notice += Forward;
+        }
+    }
+
+    /// <summary>束ねた各ソースの接続通知を中継する。</summary>
+    public event Action<CommentSourceNotice>? Notice;
+
+    private void Forward(CommentSourceNotice notice)
+    {
+        try { Notice?.Invoke(notice); }
+        catch { /* 通知先の例外でソースを止めない */ }
     }
 
     public void Start(CancellationToken ct)
@@ -43,6 +56,24 @@ public sealed class CompositeCommentSource : ICommentSource
             picked.AddRange(source.Drain(max - picked.Count));
         }
         return picked;
+    }
+
+    /// <summary>各ソースの破棄件数の合計。</summary>
+    public long DroppedCount => _sources.OfType<IDropCounter>().Sum(s => s.DroppedCount);
+
+    public async Task StartAsync(CancellationToken ct)
+    {
+        foreach (var source in _sources) await source.StartAsync(ct);
+    }
+
+    public async ValueTask StopAsync()
+    {
+        foreach (var source in _sources)
+        {
+            if (source is ICommentSourceDiagnostics diagnostics) diagnostics.Notice -= Forward;
+            try { await source.StopAsync(); }
+            catch { /* Continue closing independent sources. */ }
+        }
     }
 
     public void Dispose()

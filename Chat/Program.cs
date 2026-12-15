@@ -1,4 +1,5 @@
-﻿﻿using Medoz.MultiLLMClient;
+﻿using Medoz.AiTuber.Core;
+using Medoz.MultiLLMClient;
 using Medoz.Voicevox;
 
 Console.WriteLine("使用するLLMを選択してください:");
@@ -27,15 +28,15 @@ switch (llmChoice)
         return;
 }
 
-Console.Write("APIキーを入力してください: ");
-apiKey = Console.ReadLine() ?? "";
-if (string.IsNullOrEmpty(apiKey))
+var config = AppConfig.LoadFromEnvironment() with { LlmProvider = clientType };
+apiKey = config.LlmApiKey;
+if (string.IsNullOrWhiteSpace(apiKey))
 {
-    Console.WriteLine("APIキーが入力されていません。");
+    Console.Error.WriteLine($"{config.LlmApiKeyEnvName} を設定してください。");
     return;
 }
-
-ILLMClient client = LLMClientFactory.CreateClient(clientType, apiKey);
+var filter = new ModerationFilter(config.BannedWords);
+var client = LLMClientFactory.CreateChatClient(clientType, apiKey);
 
 Console.Write("システムプロンプトを入力してください: ");
 string systemPrompt = Console.ReadLine() ?? "";
@@ -47,7 +48,10 @@ int speakerId = 3;
 
 Console.Write("VOICEVOXで発話しますか? (y/N): ");
 string? speakChoice = Console.ReadLine();
-if (speakChoice?.Trim().ToLower() == "y")
+bool speak = string.Equals(speakChoice?.Trim(), "y", StringComparison.OrdinalIgnoreCase);
+using var lease = speak ? SpeechResourceLock.TryAcquire(SpeechResourceLock.DefaultPath(config.DataDir), "Chat", out _) : null;
+if (speak && lease is null) { Console.Error.WriteLine("音声出力を使用中です。"); return; }
+if (speak)
 {
     string voicevoxUrl = Environment.GetEnvironmentVariable("VOICEVOX_URL") ?? "http://127.0.0.1:50021";
     string defaultDeviceName = Environment.GetEnvironmentVariable("VOICEVOX_OUTPUT_DEVICE") ?? "CABLE Input";
@@ -79,16 +83,18 @@ if (speakChoice?.Trim().ToLower() == "y")
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"発話の初期化に失敗しました: {ex.Message}");
+        Console.WriteLine($"発話の初期化に失敗しました: {ex.GetType().Name}");
         return;
     }
 }
 
+using var ownedPlayer = audioPlayer;
 while (true)
 {
     Console.Write("質問を入力してください (終了するには exit と入力): ");
     string? input = Console.ReadLine();
 
+    if (input is null) break;
     if (string.IsNullOrEmpty(input))
     {
         continue;
@@ -101,20 +107,26 @@ while (true)
 
     try
     {
-        string response = await client.GenerateTextAsync(systemPrompt, input);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        string response = await client.GenerateAsync(systemPrompt, [new("user", input)], ct: deadline.Token);
+        if (!filter.Check(response, ModerationPurpose.LiveSpeech).Allowed)
+        {
+            Console.WriteLine("審査により回答を表示できません。");
+            continue;
+        }
         Console.WriteLine("回答: " + response);
 
         if (voicevoxClient is not null && audioPlayer is not null)
         {
-            byte[] wav = await voicevoxClient.SynthesizeAsync(response, speakerId);
-            await audioPlayer.PlayWavAsync(wav);
+            byte[] wav = await voicevoxClient.SynthesizeAsync(response, speakerId, deadline.Token);
+            await audioPlayer.PlayWavAsync(wav, deadline.Token);
         }
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"エラー: {ex.Message}");
+        Console.WriteLine($"エラー: {ex.GetType().Name}");
     }
 }
 
-audioPlayer?.Dispose();
+
 Console.WriteLine("チャットを終了します。");

@@ -7,6 +7,12 @@ namespace Medoz.TwitterBot;
 public interface ITweetPoster
 {
     Task PostAsync(string text, CancellationToken ct = default);
+
+    async Task<string?> PostWithIdAsync(string text, CancellationToken ct = default)
+    {
+        await PostAsync(text, ct);
+        return null;
+    }
 }
 
 /// <summary>実投稿せずコンソール表示のみ (Python版 TWEET_DRY_RUN 相当のデフォルト挙動)</summary>
@@ -38,19 +44,36 @@ public sealed class XTweetPoster : ITweetPoster
             ExpiresIn: 0,
             AccessToken: config.XAccessToken,
             Scope: Scopes.tweet_read | Scopes.tweet_write | Scopes.users_read,
-            RefreshToken: string.IsNullOrEmpty(config.XAccessSecret) ? null : config.XAccessSecret);
-        var client = new XClient(config.XApiKey, config.XApiSecret, token);
+            RefreshToken: null);
+        var client = new XClient("", "", token);
         return new XTweetPoster(client);
     }
 
-    public async Task PostAsync(string text, CancellationToken ct = default)
+    public Task PostAsync(string text, CancellationToken ct = default) => PostWithIdAsync(text, ct);
+
+    public async Task<string?> PostWithIdAsync(string text, CancellationToken ct = default)
     {
-        var response = await _client.PostTweetAsync(text);
+        // 送信前の中止は「送っていない」= 失敗確定
+        if (ct.IsCancellationRequested)
+        {
+            throw new PublishRejectedException("送信前に中止しました");
+        }
+        // タイムアウト・通信断 (HttpRequestException / TaskCanceledException) はそのまま伝播 = 成否不明
+        var response = await _client.PostTweetAsync(text, ct);
         if (!response.IsSuccess)
         {
-            throw new InvalidOperationException(
-                $"ツイート投稿に失敗しました: {response.ErrorTitle} - {response.ErrorMessage}");
+            string message = $"ツイート投稿に失敗しました ({response.StatusCode}): {response.ErrorTitle} - {response.ErrorMessage}";
+            throw ClassifyFailure(response.StatusCode, message);
         }
-        Console.WriteLine($"[投稿完了] {text}");
+        return response.Content!.Id;
     }
+
+    /// <summary>
+    /// X API のエラー応答を分類する。4xx (認証・権限・重複・レート制限など) は相手が明示的に拒否した = 投稿されていない。
+    /// 5xx は相手側で処理されたかどうか分からないため成否不明 (自動再送しない)。
+    /// </summary>
+    public static Exception ClassifyFailure(int statusCode, string message)
+        => statusCode is >= 400 and < 500
+            ? new PublishRejectedException(message)
+            : new InvalidOperationException(message);
 }

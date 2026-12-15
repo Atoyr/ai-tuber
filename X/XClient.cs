@@ -2,8 +2,6 @@
 using System.Text;
 using System.Text.Json;
 using System.Net;
-using System.Runtime.CompilerServices;
-using Microsoft.VisualBasic;
 
 namespace Medoz.X;
 
@@ -12,6 +10,7 @@ namespace Medoz.X;
 /// </summary>
 public class XClient
 {
+    private static readonly HttpClient DefaultHttp = new();
     private readonly HttpClient _httpClient;
 
     /// <summary>
@@ -43,43 +42,18 @@ public class XClient
 
     private string _redirectUrl => $"{_domain}:{_port}";
 
-    private readonly object _oAuth2AccessTokenLock = new();
-    private OAuth2Token? _oAuth2AccessToken;
-    internal OAuth2Token? OAuth2AccessToken
-    {
-        get
-        {
-            lock (_oAuth2AccessTokenLock)
-            {
-                return _oAuth2AccessToken;
-            }
-        }
-        // setは所定の箇所のみなので、lockは不要
-        private set => _oAuth2AccessToken = value;
-    }
+    private readonly SemaphoreSlim _authorization = new(1, 1);
+    internal OAuth2Token? OAuth2AccessToken { get; private set; }
 
     /// <summary>
     /// OAuth 2.0 認証情報
     /// </summary>
     private readonly Session _session;
 
-    // Bearer Token認証用（一部のエンドポイントで使用）
-    private readonly string? _bearerToken;
-
     /// <summary>
     /// スコープを設定する
     /// </summary>
-    private Scopes _scopse { get; init; }
-
-    // 認証タイプを示す列挙型
-    private enum AuthType
-    {
-        OAuth1,
-        OAuth2,
-        BearerToken
-    }
-
-    private readonly AuthType _authType;
+    private Scopes _scopes { get; init; }
 
     /// <summary>
     /// Initializes a new instance of the XClient class with OAuth 2.0 User Context credentials
@@ -92,13 +66,14 @@ public class XClient
         string clientSecret,
         int port = 18080,
         string domain = "http://localhost",
-        Scopes scopes = Scopes.tweet_read | Scopes.tweet_write | Scopes.users_read)
+        Scopes scopes = Scopes.tweet_read | Scopes.tweet_write | Scopes.users_read,
+        HttpClient? httpClient = null)
     {
         _domain = domain;
         _port = port;
         _session = new Session(_redirectUrl, clientId, clientSecret);
-        _scopse = scopes;
-        _httpClient = new HttpClient();
+        _scopes = scopes;
+        _httpClient = httpClient ?? DefaultHttp;
     }
 
     public XClient(
@@ -107,40 +82,52 @@ public class XClient
         OAuth2Token accessToken,
         int port = 18080,
         string domain = "http://localhost",
-        Scopes scopes = Scopes.tweet_read | Scopes.tweet_write | Scopes.users_read)
-        : this(clientId, clientSecret, port, domain)
+        Scopes scopes = Scopes.tweet_read | Scopes.tweet_write | Scopes.users_read,
+        HttpClient? httpClient = null)
+        : this(clientId, clientSecret, port, domain, scopes, httpClient)
     {
-        _httpClient = new HttpClient();
         OAuth2AccessToken = accessToken;
     }
 
-    public async Task<OAuth2Token> AuthzAsync(Action<string> authzRequestHandler)
+    public async Task<OAuth2Token> AuthzAsync(Action<string> authzRequestHandler, CancellationToken ct = default)
     {
-        return await Task.Run(() => {
-            // 長期間ロックが発生するので、OAuth2AccessTokenの実体にアクセスする
-            lock(_oAuth2AccessTokenLock)
+        await _authorization.WaitAsync(ct);
+        try
+        {
+            if (OAuth2AccessToken is not null) return OAuth2AccessToken;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(3));
+            var session = new Session(_redirectUrl, _session.ClientId, _session.ClientSecret);
+            using var listener = new HttpListener();
+            listener.Prefixes.Add(_redirectUrl + "/");
+            listener.Start();
+            authzRequestHandler(BuildAuthzUrl(session, _scopes));
+            var context = await listener.GetContextAsync().WaitAsync(timeout.Token);
+            string? code = context.Request.QueryString["code"];
+            bool valid = context.Request.IsLocal && context.Request.HttpMethod == "GET" &&
+                context.Request.Url?.AbsolutePath == "/" && context.Request.QueryString["state"] == session.State &&
+                context.Request.QueryString["error"] is null && !string.IsNullOrWhiteSpace(code);
+            using (var response = context.Response)
             {
-                if(_oAuth2AccessToken is null)
-                {
-                    var url = buildAuthzURL(_session, _scopse);
-                    authzRequestHandler(url);
-                    TaskAwaiter<string> awaiter = WaitForAuthorizationCodeAsync(url).GetAwaiter();
-                    awaiter.OnCompleted(async () =>
-                    {
-                        var code = awaiter.GetResult();
-                        var token = await GetTokenAsync(code, _session);
-                        _oAuth2AccessToken = token;
-                    });
-                }
-                return _oAuth2AccessToken!;
+                response.StatusCode = valid ? 200 : 400;
+                response.ContentType = "text/plain; charset=utf-8";
+                byte[] message = Encoding.UTF8.GetBytes(valid ?
+                    "認可応答を受け取りました。アプリに戻ってください。" : "認可応答を確認できません。");
+                response.KeepAlive = false;
+                response.ContentLength64 = message.Length;
+                response.Headers["Cache-Control"] = "no-store";
+                await response.OutputStream.WriteAsync(message, timeout.Token);
             }
-        });
+            if (!valid) throw new InvalidOperationException("認可応答を確認できません。");
+            return OAuth2AccessToken = await GetTokenAsync(code!, session, timeout.Token);
+        }
+        finally { _authorization.Release(); }
     }
 
     /// <summary>
     /// 認可エンドポイントのURLを構築する
     /// </summary>
-    private string buildAuthzURL(Session session, Scopes scopes)
+    private string BuildAuthzUrl(Session session, Scopes scopes)
     {
         Dictionary<string, string> queryParams = new()
         {
@@ -148,9 +135,9 @@ public class XClient
             { "client_id", session.ClientId },
             { "redirect_uri", session.RedirectUri },
             { "scope", scopes.ToScopeString()},
-            { "state", _session.State },
-            { "code_challenge", _session.CodeChallenge },
-            { "code_challenge_method", _session.CodeChallengeMethod }
+            { "state", session.State },
+            { "code_challenge", session.CodeChallenge },
+            { "code_challenge_method", session.CodeChallengeMethod }
         };
         var queryString = string.Join("&", queryParams.Select(kvp =>
                 $"{Uri.EscapeDataString(kvp.Key)}={Uri.EscapeDataString(kvp.Value)}"));
@@ -158,100 +145,6 @@ public class XClient
         var endpoint = $"{_authzEndpoint}?{queryString}";
 
         return endpoint;
-    }
-
-    private string GetResponseHtml(string title, string header,string message)
-    {
-        return $"<html><head><title>{title}</title></head><body><h1>{header}</h1><p>{message}</p></body></html>";
-    }
-
-    /// <summary>
-    /// ローカルHTTPサーバーを起動して認可コードを待ち受ける
-    /// </summary>
-    /// <returns>認可コード</returns>
-    private async Task<string> WaitForAuthorizationCodeAsync(string authzUrl)
-    {
-        TaskCompletionSource<string> authorizationCodeTaskSource = new TaskCompletionSource<string>();
-        string? authorizationCode = null;
-
-        // HTTPサーバーの設定
-        HttpListener listener = new();
-        listener.Prefixes.Add(_redirectUrl + "/");
-
-        try
-        {
-            listener.Start();
-
-            // 非同期でリクエストを待ち受け
-            ThreadPool.QueueUserWorkItem(async (state) =>
-            {
-                try
-                {
-                    HttpListenerContext context = await listener.GetContextAsync();
-                    HttpListenerRequest request = context.Request;
-                    HttpListenerResponse response = context.Response;
-
-                    // クエリパラメータから認可コードを取得
-                    if (request.QueryString.AllKeys.Contains("code"))
-                    {
-                        authorizationCode = request.QueryString.Get("code");
-                        Console.WriteLine($"Authorization Code: {authorizationCode}");
-
-                        // ブラウザに成功メッセージを返す
-                        string responseString = GetResponseHtml("認証成功", "認証が成功しました", "このウィンドウを閉じて、アプリケーションに戻ってください。");
-                        byte[] buffer = Encoding.UTF8.GetBytes(responseString);
-
-                        response.ContentType = "text/html; charset=utf-8";
-                        response.ContentLength64 = buffer.Length;
-                        response.StatusCode = 200;
-
-                        Stream output = response.OutputStream;
-                        await output.WriteAsync(buffer, 0, buffer.Length);
-                        output.Close();
-
-                        // タスクを完了としてマーク
-                        authorizationCodeTaskSource.SetResult(authorizationCode ?? "");
-                    }
-                    else if (request.QueryString.AllKeys.Contains("error"))
-                    {
-                        string error = request.QueryString.Get("error")!;
-                        string errorDescription = request.QueryString.Get("error_description") ?? "詳細情報なし";
-
-                        // ブラウザにエラーメッセージを返す
-                        string responseString = GetResponseHtml("認証エラー", "認証エラーが発生しました", $"エラー: {error}<br>説明: {errorDescription}");
-
-                        byte[] buffer = Encoding.UTF8.GetBytes(responseString);
-
-                        response.ContentType = "text/html; charset=utf-8";
-                        response.ContentLength64 = buffer.Length;
-                        response.StatusCode = 400;
-
-                        Stream output = response.OutputStream;
-                        await output.WriteAsync(buffer, 0, buffer.Length);
-                        output.Close();
-
-                        // タスクをエラーとしてマーク
-                        authorizationCodeTaskSource.SetException(new Exception($"認証エラー: {error} - {errorDescription}"));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    authorizationCodeTaskSource.SetException(ex);
-                }
-                finally
-                {
-                    listener.Stop();
-                }
-            });
-
-            // 認可コードを待機
-            return await authorizationCodeTaskSource.Task;
-        }
-        catch (Exception)
-        {
-            listener.Stop();
-            throw;
-        }
     }
 
     /// <summary>
@@ -263,7 +156,7 @@ public class XClient
     /// <exception cref="Exception"></exception>
     private async Task<OAuth2Token> GetTokenAsync(
         string code,
-        Session session)
+        Session session, CancellationToken ct)
     {
         var body = new Dictionary<string, string>
         {
@@ -275,23 +168,24 @@ public class XClient
         var basic = Convert.ToBase64String(Encoding.ASCII.GetBytes($"{session.ClientId}:{session.ClientSecret}"));
 
         var content = new FormUrlEncodedContent(body);
-        var request = new HttpRequestMessage(HttpMethod.Post, _tokenEndpoint);
+        using var request = new HttpRequestMessage(HttpMethod.Post, _tokenEndpoint);
         request.Headers.Authorization = new AuthenticationHeaderValue(
             "Basic", basic
         );
         request.Content = content;
-        var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
-        var responseContent = await response.Content.ReadAsStringAsync();
+        using var response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
+        var responseContent = await response.Content.ReadAsStringAsync(ct);
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new Exception($"Failed to get access token: {responseContent}");
+            throw new Exception($"Failed to get access token ({(int)response.StatusCode}).");
         }
 
         var token = JsonSerializer.Deserialize<OAuth2Token>(responseContent);
-        if (token is null)
+        if (token is null || !string.Equals(token.TokenType, "bearer", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(token.AccessToken) || !token.Scope.HasFlag(_scopes))
         {
-            throw new Exception("Failed to deserialize access token");
+            throw new InvalidOperationException("X のアクセストークンまたは許可範囲を確認できません。");
         }
         return token;
     }
@@ -310,39 +204,20 @@ public class XClient
         return request;
     }
 
-    private XResponse<T> CreateError<T>(ErrorResponse? error)
-    {
-        if (error is null)
-        {
-            return new XResponse<T>(500, default, "Unknown error", "An unknown error occurred");
-        }
-        var status = error.Status is null ? 500 : int.Parse(error.Status);
-        return new XResponse<T>(status, default, error!.Title, error!.Detail);
-    }
-
-    private XResponse<T> CreateResponse<T>(int statusCode, T? content)
-    {
-        if (content is null)
-        {
-            return new XResponse<T>(500, default, "Unknown error", "An unknown error occurred");
-        }
-        return new XResponse<T>(statusCode, content);
-    }
-
     /// <summary>
     /// Posts a tweet to the authenticated user's timeline
     /// </summary>
     /// <param name="text"></param>
     /// <returns></returns>
     /// <exception cref="ArgumentException"></exception>
-    public async Task<XResponse<PostTweetResponse>> PostTweetAsync(string text)
+    public async Task<XResponse<PostTweetResponse>> PostTweetAsync(string text, CancellationToken ct = default)
     {
         if (!string.IsNullOrEmpty(text) && text.Length > _tweetLength)
         {
             throw new ArgumentException($"Tweet text cannot exceed {_tweetLength} characters", nameof(text));
         }
 
-        var request = GenerateHttpRequest(_postTweetEndpoint);
+        using var request = GenerateHttpRequest(_postTweetEndpoint);
         var payload = new Dictionary<string, string>
         {
             { "text", text }
@@ -352,38 +227,39 @@ public class XClient
 
         request.Content = content;
 
-        var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
-        var responseContent = await response.Content.ReadAsStringAsync();
-
-        if (!response.IsSuccessStatusCode)
+        return await SendAsync(request, (data, code) => new PostTweetResponse
         {
-            return CreateError<PostTweetResponse>(JsonSerializer.Deserialize<ErrorResponse>(responseContent));
-        }
-
-        return CreateResponse(
-            (int)response.StatusCode,
-            JsonSerializer.Deserialize<PostTweetResponse>(responseContent));
+            Id = data.GetProperty("id").GetString(),
+            StatusCode = code,
+            IsSuccess = true,
+        }, ct);
     }
 
-    /// <summary>
-    /// Gets the authenticated user's profile information
-    /// </summary>
-    /// <returns></returns>
-    public async Task<XResponse<GetMeResponse>> GetMeAsync()
+    public async Task<XResponse<GetMeResponse>> GetMeAsync(CancellationToken ct = default)
     {
-        var request = GenerateHttpRequest(_postTweetEndpoint);
+        using var request = GenerateHttpRequest(_getMeEndpoint);
+        request.Method = HttpMethod.Get;
+        return await SendAsync(request, (data, _) => data.Deserialize<GetMeResponse>()!, ct);
+    }
 
-        var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
-        var responseContent = await response.Content.ReadAsStringAsync();
-
-        // TODO: Deserialize response content
+    private async Task<XResponse<T>> SendAsync<T>(HttpRequestMessage request,
+        Func<JsonElement, int, T> parse, CancellationToken ct)
+    {
+        using var response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
+        int code = (int)response.StatusCode;
         if (!response.IsSuccessStatusCode)
+            return new(code, default, "X API", $"HTTP {code}");
+        try
         {
-            return CreateError<GetMeResponse>(JsonSerializer.Deserialize<ErrorResponse>(responseContent));
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("errors", out _) &&
+                root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object &&
+                data.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(id.GetString()))
+                return new(code, parse(data, code));
         }
-
-        return CreateResponse(
-            (int)response.StatusCode,
-            JsonSerializer.Deserialize<GetMeResponse>(responseContent));
+        catch (JsonException) { }
+        return new(code, default, "X API", "Unconfirmed response");
     }
 }

@@ -14,7 +14,7 @@ namespace Medoz.Live;
 /// クォータ配慮のため liveChatMessages.list が返す pollingIntervalMillis に従って待機し、
 /// nextPageToken を引き継いでポーリングする。
 /// </summary>
-public class YouTubeCommentSource : ICommentSource
+public class YouTubeCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics
 {
     private const string ApiBase = "https://www.googleapis.com/youtube/v3/";
 
@@ -28,7 +28,7 @@ public class YouTubeCommentSource : ICommentSource
     private readonly string _apiKey;
     private readonly HttpClient _http;
 
-    private readonly ConcurrentQueue<Comment> _queue = new();
+    private readonly BoundedCommentQueue _queue = new();
     private Task? _worker;
 
     /// <summary>1ページ分の取得結果</summary>
@@ -52,6 +52,7 @@ public class YouTubeCommentSource : ICommentSource
         _apiKey = apiKey;
         // handler 注入時もラップした HttpClient を自前で破棄する
         _http = handler is null ? new HttpClient() : new HttpClient(handler);
+        _http.Timeout = TimeSpan.FromSeconds(30); // 応答しない API で停止・再試行が遅れないよう期限を設ける
     }
 
     /// <summary>
@@ -128,13 +129,33 @@ public class YouTubeCommentSource : ICommentSource
         return null;
     }
 
-    public void Start(CancellationToken ct)
-    {
-        // 起動時に activeLiveChatId を解決する。ライブでなければここで例外を投げて即座に気付けるようにする。
-        string liveChatId = ResolveActiveLiveChatIdAsync(ct).GetAwaiter().GetResult();
-        Console.WriteLine($"YouTube Live に接続しました (videoId={_videoId})");
+    public void Start(CancellationToken ct) => StartAsync(ct).GetAwaiter().GetResult();
 
-        _worker = Task.Run(() => PollLoopAsync(liveChatId, ct), ct);
+    public async Task StartAsync(CancellationToken ct)
+    {
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken token;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_cleanup is not null, this);
+            if (_worker is not null) throw new InvalidOperationException("YouTube source already started.");
+            _registration = ct.Register(_stop.Cancel);
+            token = _stop.Token;
+            _worker = Task.Run(RunAsync);
+        }
+        await ready.Task.ConfigureAwait(false);
+
+        async Task RunAsync()
+        {
+            try
+            {
+                string chat = await ResolveActiveLiveChatIdAsync(token).ConfigureAwait(false);
+                ready.TrySetResult();
+                await PollLoopAsync(chat, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { ready.TrySetCanceled(token); }
+            catch (Exception ex) { ready.TrySetException(ex); }
+        }
     }
 
     /// <summary>
@@ -143,8 +164,10 @@ public class YouTubeCommentSource : ICommentSource
     /// </summary>
     public async Task<string> ResolveActiveLiveChatIdAsync(CancellationToken ct)
     {
-        string url = $"{ApiBase}videos?part=liveStreamingDetails&id={Uri.EscapeDataString(_videoId)}&key={Uri.EscapeDataString(_apiKey)}";
-        using var response = await _http.GetAsync(url, ct);
+        string url = $"{ApiBase}videos?part=liveStreamingDetails&id={Uri.EscapeDataString(_videoId)}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Add("x-goog-api-key", _apiKey);
+        using var response = await _http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
@@ -176,13 +199,15 @@ public class YouTubeCommentSource : ICommentSource
     public async Task<ChatPage> FetchMessagesAsync(string liveChatId, string? pageToken, CancellationToken ct)
     {
         string url = $"{ApiBase}liveChatMessages?liveChatId={Uri.EscapeDataString(liveChatId)}"
-                   + $"&part=snippet,authorDetails&key={Uri.EscapeDataString(_apiKey)}";
+                   + $"&part=snippet,authorDetails";
         if (!string.IsNullOrEmpty(pageToken))
         {
             url += $"&pageToken={Uri.EscapeDataString(pageToken)}";
         }
 
-        using var response = await _http.GetAsync(url, ct);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Add("x-goog-api-key", _apiKey);
+        using var response = await _http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
@@ -209,7 +234,22 @@ public class YouTubeCommentSource : ICommentSource
                 // テキストコメント以外 (スーパーチャットの金額のみ等) は displayMessage が無いのでスキップ
                 if (!string.IsNullOrEmpty(message))
                 {
-                    comments.Add(new Comment(author, message));
+                    comments.Add(new Comment(author, message)
+                    {
+                        // 再試行時の重複排除と鮮度判定のため、メッセージ ID と投稿時刻を保持する
+                        Id = item.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String
+                             && !string.IsNullOrEmpty(idProp.GetString())
+                            ? "youtube:" + idProp.GetString()
+                            : null,
+                        Source = "youtube",
+                        ViewerId = ad.ValueKind == JsonValueKind.Object && ad.TryGetProperty("channelId", out var channelId)
+                                   && channelId.ValueKind == JsonValueKind.String ? channelId.GetString() : null,
+                        SentAt = snippet.TryGetProperty("publishedAt", out var pub) && pub.ValueKind == JsonValueKind.String
+                                 && DateTimeOffset.TryParse(pub.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                                     System.Globalization.DateTimeStyles.AssumeUniversal, out var sentAt)
+                            ? sentAt
+                            : null,
+                    });
                 }
             }
         }
@@ -229,6 +269,8 @@ public class YouTubeCommentSource : ICommentSource
     private async Task PollLoopAsync(string liveChatId, CancellationToken ct)
     {
         string? pageToken = null;
+        int failures = 0;
+        bool failing = false;
         bool firstPage = true; // 接続以降の新規コメントのみを流す (初回ページの既存分は捨てる)
 
         while (!ct.IsCancellationRequested)
@@ -246,21 +288,46 @@ public class YouTubeCommentSource : ICommentSource
                 }
                 firstPage = false;
                 pageToken = page.NextPageToken;
+                failures = 0;
+                if (failing)
+                {
+                    failing = false;
+                    RaiseNotice(new CommentSourceNotice("youtube", "info",
+                        "YouTube コメントの取得が復旧しました (同じ位置から再開。重複は ID で除外されます)"));
+                }
 
                 int delayMs = page.PollingIntervalMillis > 0 ? page.PollingIntervalMillis : DefaultPollIntervalMs;
                 await Task.Delay(delayMs, ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
             catch (Exception ex)
             {
                 // 一時的な HTTP エラー等ではループを殺さず、ログを出して再試行する
-                Console.WriteLine($"[youtube] コメント取得エラー: {ex.Message} ({RetryDelayMs / 1000}秒後に再試行)");
+                if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest } && pageToken is not null)
+                {
+                    pageToken = null;
+                    firstPage = true;
+                    RaiseNotice(new("youtube", "warn", "ページ位置を再取得します。取得できないコメントがある可能性があります。", PossibleGap: true));
+                    continue;
+                }
+                if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Forbidden or
+                    System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Gone })
+                {
+                    RaiseNotice(new("youtube", "error", "権限または配信状態を確認してください。コメント取得を停止しました。"));
+                    break;
+                }
+                if (!failing)
+                {
+                    failing = true;
+                    RaiseNotice(new CommentSourceNotice("youtube", "warn",
+                        $"YouTube コメントの取得に失敗しました ({ex.GetType().Name})。{RetryDelayMs / 1000}秒から間隔を延ばして再試行します"));
+                }
                 try
                 {
-                    await Task.Delay(RetryDelayMs, ct);
+                    await Task.Delay(RetryDelayMs * (1 << Math.Min(4, failures++)), ct);
                 }
                 catch (OperationCanceledException)
                 {
@@ -270,19 +337,42 @@ public class YouTubeCommentSource : ICommentSource
         }
     }
 
-    public IReadOnlyList<Comment> Drain(int max)
+    public IReadOnlyList<Comment> Drain(int max) => _queue.Drain(max);
+
+    /// <summary>取得失敗・復旧の通知 (Studio の配信ログに流す)。</summary>
+    public event Action<CommentSourceNotice>? Notice;
+
+    private void RaiseNotice(CommentSourceNotice notice)
     {
-        var picked = new List<Comment>();
-        while (picked.Count < max && _queue.TryDequeue(out var comment))
-        {
-            picked.Add(comment);
-        }
-        return picked;
+        try { Notice?.Invoke(notice); }
+        catch { /* 通知先の例外でポーリングを止めない */ }
     }
 
-    public void Dispose()
+    /// <summary>キュー上限超過・空コメントで破棄した件数。</summary>
+    public long DroppedCount => _queue.DroppedCount;
+
+    private readonly CancellationTokenSource _stop = new();
+    private CancellationTokenRegistration _registration;
+    private readonly object _gate = new();
+    private Task? _cleanup;
+
+    public void Dispose() => _ = StopAsync();
+
+    public ValueTask StopAsync()
     {
-        _http.Dispose();
-        GC.SuppressFinalize(this);
+        lock (_gate) return new(_cleanup ??= CleanupAsync());
     }
+
+    private async Task CleanupAsync()
+    {
+        await _stop.CancelAsync();
+        try { if (_worker is not null) await _worker.ConfigureAwait(false); }
+        finally
+        {
+            await _registration.DisposeAsync();
+            _stop.Dispose();
+            _http.Dispose();
+        }
+    }
+
 }

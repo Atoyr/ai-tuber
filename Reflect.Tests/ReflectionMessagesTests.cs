@@ -14,7 +14,7 @@ public class ReflectionMessagesTests
 
         Assert.Contains("現在日時: 2026-07-15 12:00", context);
         Assert.Contains("現在の人格設定", context);
-        Assert.Contains("あなたはサンプルです。", context);
+        Assert.DoesNotContain("あなたはサンプルです。", context);
         Assert.EndsWith("指示されたJSON形式で振り返りと人格提案を出力してください。", context);
     }
 
@@ -109,7 +109,7 @@ public class ReflectionMessagesTests
         string md = ReflectionMessages.RenderMarkdown(result, "サンプル", Now);
 
         Assert.Contains("# 人格提案 (2026-07-15 12:00) — サンプル", md);
-        Assert.Contains("character.md を書き換えません", md);
+        Assert.Contains("soul.md を書き換えません", md);
         Assert.Contains("- 常連が多い", md);
         Assert.Contains("### 性格の核", md);
         Assert.Contains("常連に名前で反応する", md);
@@ -123,5 +123,34 @@ public class ReflectionMessagesTests
         string md = ReflectionMessages.RenderMarkdown(result, "サンプル", Now);
 
         Assert.Contains("足すに値する提案はありませんでした", md);
+    }
+
+    [Theory]
+    [InlineData("""{"observations":[null],"proposals":[]}""")]
+    [InlineData("""{"observations":[],"proposals":[null]}""")]
+    [InlineData("""{"observations":[],"proposals":[{"section":"a","add":"b","reason":""}]}""")]
+    [InlineData("""{"observations":[],"proposals":[{"section":"a","add":"b\n## hidden","reason":"ok"}]}""")]
+    public void InvalidFieldsAreRejected(string raw) => Assert.Null(ReflectionMessages.Parse(raw));
+
+    [Fact]
+    public void OnlyUnambiguousLiteralReplacementsAreProposed()
+    {
+        var source = new SoulDocument("## custom\nunique\nrepeat repeat\n~~~md\n## hidden\n~~~\n<!--\n## comment\n-->\n## dup\n## dup");
+        var result = source.Validate(new(["観察"], [
+            new("custom", "value", "reason", "unique"), new("custom", "v", "r", "repeat"),
+            new("custom", "v", "r", "missing"), new("dup", "v", "r"), new("hidden", "v", "r"),
+            new("comment", "v", "r"), new("new", "v", "r")]));
+        Assert.Equal("unique", Assert.Single(result.Proposals).Replaces);
+        Assert.Contains("unique", ReflectionMessages.AllTexts(result));
+        Assert.Single(result.Observations);
+    }
+
+    [Fact]
+    public void RecallAloneIsNotEmpty()
+    {
+        string context = ReflectionMessages.BuildContext(new(), "## 独自\n内容", Now, "recall-data");
+        Assert.DoesNotContain("まだ記憶がありません", context);
+        Assert.Contains("recall-data", context);
+        Assert.Contains("recall-data", InterviewMessages.BuildOpening("## 独自", new(), Now, "recall-data"));
     }
 }

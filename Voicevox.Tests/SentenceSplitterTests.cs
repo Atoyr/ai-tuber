@@ -70,4 +70,12 @@ public class SentenceSplitterTests
         var result = await Collect(SentenceSplitter.SplitAsync(AsAsync()));
         Assert.Empty(result);
     }
+    [Fact]
+    public async Task KeepsConsecutiveTerminatorsAcrossChunks()
+    {
+        string[] chunks = ["！？", "\n", "本当！", "？はい！", "！「そう。", "」次？", "最後"];
+        string[] expected = ["本当！？", "はい！！", "「そう。」", "次？", "最後"];
+        Assert.Equal(expected, SentenceSplitter.Split(string.Concat(chunks)));
+        Assert.Equal(expected, await Collect(SentenceSplitter.SplitAsync(AsAsync(chunks))));
+    }
 }

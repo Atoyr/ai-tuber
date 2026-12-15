@@ -19,7 +19,7 @@ namespace Medoz.Live;
 /// <see cref="TryParseComment"/> / <see cref="IsPing"/> / <see cref="NormalizeChannel"/>) に
 /// 分離してあり、ここがユニットテストの主対象。
 /// </summary>
-public class TwitchCommentSource : ICommentSource
+public class TwitchCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics
 {
     private const string Host = "irc.chat.twitch.tv";
     private const int Port = 6697;
@@ -28,10 +28,11 @@ public class TwitchCommentSource : ICommentSource
     private const int ReconnectDelayMs = 5000;
 
     private readonly string _channel;
+    private readonly TimeSpan _idleTimeout;
     private readonly string _nick;
-    private readonly Func<CancellationToken, Stream> _connect;
+    private readonly Func<CancellationToken, Task<Stream>> _connect;
 
-    private readonly ConcurrentQueue<Comment> _queue = new();
+    private readonly BoundedCommentQueue _queue = new();
     private Task? _worker;
 
     /// <param name="channelOrUrl">チャンネル名 (素の名前 / <c>#name</c> / <c>twitch.tv/name</c> URL のいずれでも可)</param>
@@ -39,11 +40,16 @@ public class TwitchCommentSource : ICommentSource
     /// テスト用に注入する接続ファクトリ。未指定なら TLS で本番の Twitch IRC に接続する。
     /// 再接続のたびに呼ばれ、その都度新しいストリームを返す想定。
     /// </param>
-    public TwitchCommentSource(string channelOrUrl, Func<CancellationToken, Stream>? connectionFactory = null)
+    /// <param name="idleTimeout">受信待ち上限。既定は6分。</param>
+    public TwitchCommentSource(string channelOrUrl, Func<CancellationToken, Stream>? connectionFactory = null,
+        TimeSpan? idleTimeout = null)
     {
+        _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(6);
+        if (_idleTimeout <= TimeSpan.Zero || _idleTimeout.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(idleTimeout));
         _channel = NormalizeChannel(channelOrUrl);
         _nick = "justinfan" + Random.Shared.Next(10000, 99999);
-        _connect = connectionFactory ?? DefaultConnect;
+        _connect = connectionFactory is null ? DefaultConnect : token => Task.FromResult(connectionFactory(token));
     }
 
     /// <summary>接続先チャンネル名 (正規化済み・小文字)。</summary>
@@ -51,14 +57,17 @@ public class TwitchCommentSource : ICommentSource
 
     // ---- 接続 (本番) ----
 
-    private static Stream DefaultConnect(CancellationToken ct)
+    private static async Task<Stream> DefaultConnect(CancellationToken ct)
     {
         var client = new TcpClient();
         try
         {
-            client.Connect(Host, Port);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            await client.ConnectAsync(Host, Port, timeout.Token);
             var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
-            ssl.AuthenticateAsClient(Host);
+            try { await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = Host }, timeout.Token); }
+            catch { ssl.Dispose(); throw; }
             // SslStream と TcpClient の両方を確実に破棄できるよう合成ストリームで包む
             return new OwningStream(ssl, client);
         }
@@ -71,17 +80,33 @@ public class TwitchCommentSource : ICommentSource
 
     public void Start(CancellationToken ct)
     {
-        Console.WriteLine($"Twitch チャットに接続します (#{_channel}, 匿名接続 / APIキー不要)");
-        _worker = Task.Run(() => RunLoopAsync(ct), ct);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_cleanup is not null, this);
+            if (_worker is not null) throw new InvalidOperationException("Twitch source already started.");
+            var token = _stop.Token;
+            _registration = ct.Register(_stop.Cancel);
+            _worker = Task.Run(() => RunLoopAsync(token));
+        }
+    }
+
+    /// <summary>接続・切断・再接続の通知 (Studio の配信ログに流す)。</summary>
+    public event Action<CommentSourceNotice>? Notice;
+
+    private void RaiseNotice(CommentSourceNotice notice)
+    {
+        try { Notice?.Invoke(notice); }
+        catch { /* 通知先の例外で受信ループを止めない */ }
     }
 
     private async Task RunLoopAsync(CancellationToken ct)
     {
+        bool connectedOnce = false;
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                using Stream stream = _connect(ct);
+                using Stream stream = await _connect(ct);
                 using var reader = new StreamReader(stream, new UTF8Encoding(false));
                 using var writer = new StreamWriter(stream, new UTF8Encoding(false))
                 {
@@ -90,34 +115,45 @@ public class TwitchCommentSource : ICommentSource
                 };
 
                 // 匿名ログイン + タグ要求 + チャンネル参加 (PASS は不要)
-                await writer.WriteLineAsync("CAP REQ :twitch.tv/tags");
-                await writer.WriteLineAsync($"NICK {_nick}");
-                await writer.WriteLineAsync($"JOIN #{_channel}");
-                Console.WriteLine($"[twitch] #{_channel} に参加しました");
+                await writer.WriteLineAsync(("CAP REQ :twitch.tv/tags").AsMemory(), ct);
+                await writer.WriteLineAsync(($"NICK {_nick}").AsMemory(), ct);
+                await writer.WriteLineAsync(($"JOIN #{_channel}").AsMemory(), ct);
+                RaiseNotice(connectedOnce
+                    ? new CommentSourceNotice("twitch", "warn",
+                        $"Twitch #{_channel} に再接続しました。切断中のコメントは取得できていない可能性があります (Twitch IRC は過去分を再送しません)",
+                        PossibleGap: true)
+                    : new CommentSourceNotice("twitch", "info", "Twitch に参加しました"));
+                connectedOnce = true;
 
-                string? line;
-                while (!ct.IsCancellationRequested && (line = await reader.ReadLineAsync(ct)) is not null)
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                while (!ct.IsCancellationRequested)
                 {
+                    idle.CancelAfter(_idleTimeout);
+                    string? line = await reader.ReadLineAsync(idle.Token);
+                    if (line is null) break;
+                    if (line.Length > 16384 || line.Contains('\0')) continue;
+                    if (line.StartsWith("RECONNECT", StringComparison.Ordinal) || line.Contains(" RECONNECT", StringComparison.Ordinal) && ParseLine(line).Command == "RECONNECT") break;
                     if (IsPing(line))
                     {
                         // PONG を返さないとサーバに切断される
-                        await writer.WriteLineAsync(BuildPong(line));
+                        await writer.WriteLineAsync((BuildPong(line)).AsMemory(), ct);
                         continue;
                     }
 
-                    if (TryParseComment(line, out var comment))
+                    if (TryParseComment(line, out var comment, _channel))
                     {
                         _queue.Enqueue(comment);
                     }
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[twitch] 接続エラー: {ex.Message} ({ReconnectDelayMs / 1000}秒後に再接続)");
+                RaiseNotice(new CommentSourceNotice("twitch", "warn",
+                    $"Twitch の接続が切れました ({ex.GetType().Name})。{ReconnectDelayMs / 1000}秒後に再接続します", PossibleGap: true));
             }
 
             if (ct.IsCancellationRequested)
@@ -130,27 +166,39 @@ public class TwitchCommentSource : ICommentSource
             {
                 await Task.Delay(ReconnectDelayMs, ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
         }
     }
 
-    public IReadOnlyList<Comment> Drain(int max)
+    public IReadOnlyList<Comment> Drain(int max) => _queue.Drain(max);
+
+    /// <summary>キュー上限超過・空コメントで破棄した件数。</summary>
+    public long DroppedCount => _queue.DroppedCount;
+
+    private readonly CancellationTokenSource _stop = new();
+    private CancellationTokenRegistration _registration;
+    private readonly object _gate = new();
+    private Task? _cleanup;
+
+    public void Dispose() => _ = StopAsync();
+
+    public ValueTask StopAsync()
     {
-        var picked = new List<Comment>();
-        while (picked.Count < max && _queue.TryDequeue(out var comment))
-        {
-            picked.Add(comment);
-        }
-        return picked;
+        lock (_gate) return new(_cleanup ??= CleanupAsync());
     }
 
-    public void Dispose()
+    private async Task CleanupAsync()
     {
-        // ReadLineAsync でブロック中のワーカーはキャンセルで抜ける (プロセス終了時にも回収される)
-        GC.SuppressFinalize(this);
+        await _stop.CancelAsync();
+        try { if (_worker is not null) await _worker.ConfigureAwait(false); }
+        finally
+        {
+            await _registration.DisposeAsync();
+            _stop.Dispose();
+        }
     }
 
     // ================= 以下、純粋 (副作用なし) なパース処理 =================
@@ -247,10 +295,26 @@ public class TwitchCommentSource : ICommentSource
             }
             else
             {
-                dict[pair[..eq]] = pair[(eq + 1)..];
+                dict[pair[..eq]] = DecodeTag(pair.AsSpan(eq + 1));
             }
         }
         return dict;
+    }
+
+    /// <summary>
+    /// タグのエスケープを一度だけ展開する。制御文字は利用前に拒否する。
+    /// </summary>
+    private static string DecodeTag(ReadOnlySpan<char> raw)
+    {
+        if (!raw.Contains('\\')) return raw.ToString();
+        var result = new StringBuilder(raw.Length);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            if (raw[i] != '\\') result.Append(raw[i]);
+            else if (++i < raw.Length)
+                result.Append(raw[i] switch { ':' => ';', 's' => ' ', 'r' => '\r', 'n' => '\n', var c => c });
+        }
+        return result.ToString();
     }
 
     /// <summary>
@@ -258,15 +322,20 @@ public class TwitchCommentSource : ICommentSource
     /// 著者名はタグ <c>display-name</c>、空なら login 名 (プレフィックスの <c>!</c> より前) にフォールバックする。
     /// </summary>
     public static bool TryParseComment(string line, out Comment comment)
+        => TryParseComment(line, out comment, null);
+
+    private static bool TryParseComment(string line, out Comment comment, string? channel)
     {
         comment = default!;
-        if (string.IsNullOrEmpty(line))
+        if (string.IsNullOrEmpty(line) || line.Length > 16384 || line.IndexOfAny(['\r', '\n', '\0']) >= 0)
         {
             return false;
         }
 
         var msg = ParseLine(line);
-        if (!string.Equals(msg.Command, "PRIVMSG", StringComparison.Ordinal))
+        if (msg.Command != "PRIVMSG" || msg.Parameters.Count != 1 || !msg.Parameters[0].StartsWith('#') ||
+            msg.Parameters[0].Length == 1 || string.IsNullOrWhiteSpace(msg.Prefix) ||
+            (channel is not null && !msg.Parameters[0].Equals("#" + channel, StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }
@@ -277,8 +346,18 @@ public class TwitchCommentSource : ICommentSource
             return false;
         }
 
+        if (msg.Tags.Values.Any(value => value.Length > 1024 || value.Any(char.IsControl))) return false;
         string author = ResolveAuthor(msg);
-        comment = new Comment(author, body);
+        comment = new Comment(author, body)
+        {
+            // 再接続時の重複排除と鮮度判定のため、メッセージ ID と送信時刻を保持する (無ければ null)
+            Id = msg.Tags.TryGetValue("id", out string? id) && !string.IsNullOrEmpty(id) ? "twitch:" + id : null,
+            Source = "twitch",
+            ViewerId = msg.Tags.TryGetValue("user-id", out string? viewerId) && !string.IsNullOrEmpty(viewerId) ? viewerId : null,
+            SentAt = msg.Tags.TryGetValue("tmi-sent-ts", out string? ts) && long.TryParse(ts, out long ms) && ms > 0 && ms <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()
+                ? DateTimeOffset.FromUnixTimeMilliseconds(ms)
+                : null,
+        };
         return true;
     }
 
@@ -331,7 +410,7 @@ public class TwitchCommentSource : ICommentSource
     /// </summary>
     public static string NormalizeChannel(string channelOrUrl)
     {
-        if (string.IsNullOrWhiteSpace(channelOrUrl))
+        if (string.IsNullOrWhiteSpace(channelOrUrl) || channelOrUrl.Any(char.IsControl))
         {
             throw new ArgumentException("チャンネル名または twitch.tv の URL を指定してください。", nameof(channelOrUrl));
         }
@@ -342,7 +421,8 @@ public class TwitchCommentSource : ICommentSource
         {
             string withScheme = value.Contains("://", StringComparison.Ordinal) ? value : "https://" + value;
             if (Uri.TryCreate(withScheme, UriKind.Absolute, out var uri)
-                && uri.Host.Contains("twitch.tv", StringComparison.OrdinalIgnoreCase))
+                && uri.Scheme is "https" or "http" && uri.UserInfo.Length == 0
+                && (uri.Host == "twitch.tv" || uri.Host.EndsWith(".twitch.tv", StringComparison.OrdinalIgnoreCase)))
             {
                 var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
                 if (segments.Length > 0)
@@ -353,9 +433,9 @@ public class TwitchCommentSource : ICommentSource
         }
 
         value = value.TrimStart('#').Trim();
-        if (value.Length == 0)
+        if (value.Length is 0 or > 25 || value.Any(ch => ch != '_' && !char.IsAsciiLetterOrDigit(ch)))
         {
-            throw new ArgumentException($"チャンネル名を抽出できませんでした: {channelOrUrl}", nameof(channelOrUrl));
+            throw new ArgumentException("チャンネル名の形式が不正です。", nameof(channelOrUrl));
         }
 
         return value.ToLowerInvariant();
@@ -379,6 +459,7 @@ public class TwitchCommentSource : ICommentSource
         public override long Length => _inner.Length;
         public override long Position { get => _inner.Position; set => _inner.Position = value; }
         public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
         public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
         public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
         public override void SetLength(long value) => _inner.SetLength(value);
