@@ -246,6 +246,81 @@ public sealed class SessionHostLifecycleTests : IDisposable
     }
 
     [Fact]
+    public async Task LocalVision_UsesSelectedWindowWithoutCloudCredentialsOrSavedProvider()
+    {
+        _settings.Update(s => { s.LlmProvider = "gemini"; s.LlmModel = "saved-model"; });
+        var played = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var capture = new Capture();
+        int cloudCalls = 0;
+        var dependencies = new SessionDependencies
+        {
+            LoadConfig = () => _config with { AnthropicApiKey = "", GeminiApiKey = "" },
+            CreateChatClient = (_, _) => { cloudCalls++; throw new InvalidOperationException(); },
+            CreateLocalVisionClient = () => new ChatClient(),
+            CreateCapture = (_, window) => { Assert.Equal("Minecraft", window); return capture; },
+            CreateSpeaker = (_, _, _) => new AwareSpeaker(played),
+        };
+        await using var host = new CommentarySessionHost(_settings, _ => { }, _coordinator, dependencies);
+        host.Start("Minecraft");
+        await played.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await host.StopAsync();
+        Assert.Equal(0, cloudCalls);
+        Assert.Equal("local", host.Observation!.Header.Provider);
+        Assert.Equal("potofu-vision", host.Observation.Header.Model);
+        Assert.Equal("saved-model", _settings.Current().LlmModel);
+        Assert.Equal(1, capture.DisposeCount);
+        Assert.Null(_coordinator.CurrentOwner);
+    }
+
+    [Fact]
+    public async Task LocalVision_DoesNotFallBackToCloudOnStartupFailure()
+    {
+        int cloudCalls = 0;
+        var dependencies = new SessionDependencies
+        {
+            LoadConfig = () => _config,
+            CreateChatClient = (_, _) => { cloudCalls++; return new ChatClient(); },
+            CreateLocalVisionClient = () => throw new InvalidOperationException("offline"),
+            CreateCapture = (_, _) => throw new InvalidOperationException("unexpected capture"),
+        };
+        await using var host = new CommentarySessionHost(_settings, _ => { }, _coordinator, dependencies);
+        var error = Assert.Throws<LiveSessionHostException>(() => host.Start("Minecraft"));
+        Assert.Contains("offline", error.Message);
+        Assert.Equal(0, cloudCalls);
+        Assert.Null(_coordinator.CurrentOwner);
+    }
+
+    [Fact]
+    public async Task LocalSequence_KeepsSamplingDuringInferenceAndCancelsBeforeDisposingCapture()
+    {
+        using var image = new System.Drawing.Bitmap(96, 54);
+        using var data = new MemoryStream();
+        image.Save(data, System.Drawing.Imaging.ImageFormat.Jpeg);
+        var capture = new Capture { Jpeg = data.ToArray() };
+        var vision = new SequenceClient();
+        var dependencies = new SessionDependencies
+        {
+            LoadConfig = () => _config,
+            CreateLocalVisionClient = () => vision,
+            CreateCapture = (config, _) => { Assert.Equal(448, config.MaxImageWidth); return capture; },
+            CreateSpeaker = (_, _, _) => new Speaker(),
+        };
+        await using var host = new CommentarySessionHost(_settings, _ => { }, _coordinator, dependencies);
+        host.Start("Minecraft");
+        var frames = await vision.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        int samples = Volatile.Read(ref capture.Samples);
+        await WaitUntil(() => Volatile.Read(ref capture.Samples) > samples);
+        Assert.Equal(3, frames.Count);
+        Assert.True(frames[0].Offset < frames[1].Offset && frames[1].Offset < TimeSpan.Zero);
+        Assert.Equal(TimeSpan.Zero, frames[2].Offset);
+        await host.StopAsync();
+        Assert.Equal(1, vision.Calls);
+        Assert.True(vision.Token.IsCancellationRequested);
+        Assert.Equal(1, capture.DisposeCount);
+        Assert.Null(_coordinator.CurrentOwner);
+    }
+
+    [Fact]
     public async Task Commentary_SpeakerCreationFailure_DisposesCapture_AndCanRetry()
     {
         var capture = new Capture();
@@ -361,8 +436,10 @@ public sealed class SessionHostLifecycleTests : IDisposable
     private sealed class Capture : IWindowCapture, IDisposable
     {
         public int DisposeCount;
+        public int Samples;
+        public byte[] Jpeg { get; init; } = [1];
         public string TargetTitle => "fake window";
-        public byte[] CaptureJpeg() => [1];
+        public byte[] CaptureJpeg() { Interlocked.Increment(ref Samples); return Jpeg; }
         public void Dispose() => Interlocked.Increment(ref DisposeCount);
     }
     private sealed class Speaker : ISpeaker, IDisposable
@@ -372,7 +449,22 @@ public sealed class SessionHostLifecycleTests : IDisposable
         public Task SpeakAsync(string text, CancellationToken ct = default) => Task.CompletedTask;
         public void Dispose() { Interlocked.Increment(ref DisposeCount); OnDispose?.Invoke(); }
     }
-    private sealed class ChatClient : IChatClient
+    private sealed class SequenceClient : ChatClient, IImageSequenceClient
+    {
+        public TaskCompletionSource<IReadOnlyList<TimedImage>> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls;
+        public CancellationToken Token;
+        public async Task<string> GenerateWithImagesAsync(string system, IReadOnlyList<TimedImage> frames, string text,
+            int maxTokens, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Calls);
+            Token = ct;
+            Started.TrySetResult(frames);
+            await Task.Delay(Timeout.Infinite, ct);
+            return "";
+        }
+    }
+    private class ChatClient : IChatClient
     {
         public Task<string> GenerateAsync(string system, IReadOnlyList<ChatMessage> messages,
             int maxTokens = 300, CancellationToken ct = default) => Task.FromResult("safe reply");

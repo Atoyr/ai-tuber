@@ -12,7 +12,8 @@ public sealed class SessionDependencies
     public SessionDependencies(Action<float>? onAudioLevel = null)
     {
         CreateAudioSink = device => new OwnedAudioSink(new AudioPlayer(device, onAudioLevel));
-        CreateSpeaker = (config, device, speakerId) => new VoicevoxSpeaker(new VoicevoxClient(config.VoicevoxUrl),
+        CreateSpeaker = (config, device, speakerId) => new VoicevoxSpeaker(
+            CreateLocalVisionClient is null ? new VoicevoxClient(config.VoicevoxUrl) : FarmGame.LocalVoicevox(config.VoicevoxUrl),
             new AudioPlayer(device, onAudioLevel), speakerId, new EmotionStyleMap(speakerId, config.StylesFor(speakerId)));
     }
     public TimeSpan? StopResponseTimeout { get; init; }
@@ -22,6 +23,7 @@ public sealed class SessionDependencies
     public Func<AppConfig, ISynthesizer> CreateSynthesizer { get; init; }
         = config => new VoicevoxSynthesizer(new VoicevoxClient(config.VoicevoxUrl));
     public Func<IChatClient> CreateFarmClient { get; init; } = () => new Unified.FarmAiClient();
+    public Func<IChatClient>? CreateLocalVisionClient { get; init; }
     public Func<AppConfig, ISynthesizer> CreateFarmSynthesizer { get; init; }
         = config => FarmGame.LocalSynthesizer(config.VoicevoxUrl);
     public Func<string, IAudioSink> CreateAudioSink { get; init; }

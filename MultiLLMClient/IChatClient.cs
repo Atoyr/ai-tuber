@@ -10,6 +10,16 @@ public record ChatMessage(string Role, string Content)
 /// <summary>Vision 用の画像データ。MediaType は "image/jpeg" など</summary>
 public record ImageContent(string MediaType, string Base64Data);
 
+/// <summary>最後の画像を基準にした撮影時刻。過去の画像は負のオフセットを持つ。</summary>
+public record TimedImage(TimeSpan Offset, ImageContent Image);
+
+/// <summary>複数の画像を一度に比較できるクライアントのみが実装する。</summary>
+public interface IImageSequenceClient : IChatClient
+{
+    Task<string> GenerateWithImagesAsync(string system, IReadOnlyList<TimedImage> frames, string text,
+        int maxTokens, CancellationToken ct);
+}
+
 /// <summary>
 /// 会話履歴・Vision・streaming に対応したチャットクライアント。
 /// 既存の <see cref="ILLMClient"/> を壊さずに拡張する。

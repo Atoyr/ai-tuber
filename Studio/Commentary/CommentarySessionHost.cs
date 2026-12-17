@@ -146,12 +146,13 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             var studio = _settings.Current();
             config = config with { LlmProvider = studio.LlmProvider ?? config.LlmProvider };
 
-            if (!new[] { "claude", "gemini", "openai" }.Contains(config.LlmProvider.ToLowerInvariant()))
+            var localVision = _dependencies.CreateLocalVisionClient;
+            if (localVision is null && !new[] { "claude", "gemini", "openai" }.Contains(config.LlmProvider.ToLowerInvariant()))
             {
                 throw new LiveSessionHostException(400,
                     $"未知の LLM プロバイダです: {config.LlmProvider} (claude / gemini / openai)");
             }
-            if (string.IsNullOrEmpty(config.LlmApiKey))
+            if (localVision is null && string.IsNullOrEmpty(config.LlmApiKey))
             {
                 throw new LiveSessionHostException(400,
                     $"環境変数 {config.LlmApiKeyEnvName} が未設定です (LLM_PROVIDER={config.LlmProvider})");
@@ -171,8 +172,18 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             var runtime = resolved.Runtime;
             config = runtime.Config;
             var effective = resolved.Effective;
-            var chatClient = _dependencies.CreateChatClient(runtime, effective.LlmModel);
-            AttachUsage(chatClient, config.LlmProvider, effective.LlmModel, text => Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn", text)));
+            IChatClient chatClient;
+            if (localVision is not null)
+            {
+                // Never fall back to a saved cloud provider when the local server is unavailable.
+                chatClient = localVision();
+                effective = effective with { LlmProvider = "local", LlmModel = LocalVisionClient.Model };
+            }
+            else
+            {
+                chatClient = _dependencies.CreateChatClient(runtime, effective.LlmModel);
+                AttachUsage(chatClient, config.LlmProvider, effective.LlmModel, text => Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn", text)));
+            }
 
             // ゲーム知識: リクエスト → 環境変数 GAME_KNOWLEDGE の順 (CLI の --game と同じ解決順)
             string? knowledge = !string.IsNullOrWhiteSpace(game) ? game.Trim()
@@ -191,7 +202,10 @@ public sealed class CommentarySessionHost : IAsyncDisposable
             ISpeaker? speaker = null;
             try
             {
-                capture = _dependencies.CreateCapture(config, window);
+                bool temporal = localVision is not null && chatClient is IImageSequenceClient;
+                // 3枚の合計画素数を従来の1枚程度に抑える。OBS のゲーム映像は別系統。
+                var captureConfig = temporal ? config with { MaxImageWidth = Math.Min(config.MaxImageWidth, 448) } : config;
+                capture = _dependencies.CreateCapture(captureConfig, window);
                 var filter = runtime.CreateFilter();
                 speaker = _dependencies.CreateSpeaker(config, effective.OutputDevice, effective.SpeakerId);
 
@@ -233,7 +247,7 @@ public sealed class CommentarySessionHost : IAsyncDisposable
                 _observer = observer;
                 previousObservation?.Dispose();
                 observer.State(SessionState.Running);
-                _runTask = Task.Run(() => RunLoopAsync(loop, config, cts.Token));
+                _runTask = Task.Run(() => RunLoopAsync(loop, config, temporal ? capture : null, cts.Token));
 
                 Emit(new CommentaryStateChanged(DateTimeOffset.Now, "Running"));
                 return new CommentaryStatus("Running", _window, _startedAt);
@@ -251,10 +265,15 @@ public sealed class CommentarySessionHost : IAsyncDisposable
     /// 実況を回すループ。待ち時間は毎回 studio.json を読み直して計算するため、
     /// キャプチャ間隔・方式 (interval / afterSpeech) の UI 変更が次の待ちから即時反映される。
     /// </summary>
-    private async Task RunLoopAsync(CommentaryLoop loop, AppConfig config, CancellationToken ct)
+    private async Task RunLoopAsync(CommentaryLoop loop, AppConfig config, IWindowCapture? sampler, CancellationToken ct)
     {
         try
         {
+            if (sampler is not null)
+            {
+                await RunTemporalAsync(loop, sampler, config, ct);
+                return;
+            }
             while (!ct.IsCancellationRequested)
             {
                 var start = DateTime.UtcNow;
@@ -288,6 +307,57 @@ public sealed class CommentarySessionHost : IAsyncDisposable
                 $"[error] 実況ループが停止しました: {ex.Message} (停止ボタンで資源を解放すると再開始できます)"));
             Emit(new CommentaryStateChanged(DateTimeOffset.Now, "Faulted"));
             _observer?.State(SessionState.Faulted);
+        }
+    }
+
+    private async Task RunTemporalAsync(CommentaryLoop loop, IWindowCapture capture, AppConfig config, CancellationToken ct)
+    {
+        var scenes = new SceneChanges();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+        Task<string?>? speaking = null;
+        TimeSpan? finished = null;
+        bool failed = false;
+        try
+        {
+            do
+            {
+                ct.ThrowIfCancellationRequested();
+                if (speaking is { IsCompleted: true })
+                {
+                    if (await speaking is null) scenes.RetryAfterInterval();
+                    speaking = null;
+                    finished = clock.Elapsed;
+                }
+                try
+                {
+                    byte[] jpeg = capture is WgcWindowCapture wgc ? await wgc.SampleAsync(ct) : capture.CaptureJpeg();
+                    scenes.Add(SceneSample.Decode(clock.Elapsed, jpeg));
+                    failed = false;
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    scenes.Clear();
+                    if (!failed) Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn",
+                        $"画面取得を中断しました ({ex.GetType().Name})。対象のウィンドウを確認してください。"));
+                    failed = true;
+                    continue;
+                }
+                // 読み上げ中も最新の映像を保持する。終了時にはその時点で有効な変化だけを見る。
+                if (speaking is not null) continue;
+                var settings = SettingsMerger.Merge(config, _settings.Current());
+                if (settings.CommentaryTimingMode == CommentaryTiming.AfterSpeech && finished is { } end &&
+                    (clock.Elapsed - end).TotalSeconds < settings.CommentaryAfterSpeechSec) continue;
+                if (scenes.Select(settings.CaptureIntervalSec) is not { } sequence) continue;
+                Emit(new CommentaryLogMessage(DateTimeOffset.Now, "info",
+                    $"時系列実況 {sequence.Reason} / 差分 {sequence.Change:P0} / 直近 {-sequence.Images[0].Offset.TotalSeconds:F1}秒の3枚"));
+                speaking = loop.RunSequenceAsync(sequence.Images, ct);
+            } while (await timer.WaitForNextTickAsync(ct));
+        }
+        finally
+        {
+            scenes.Clear();
+            if (speaking is not null) await speaking;
         }
     }
 

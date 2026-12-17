@@ -298,9 +298,14 @@ function applyStatus(status) {
 
   const commentaryBusy = commentary.state === "Starting" || commentary.state === "Stopping";
   commentaryStartBtn.disabled = commentaryBusy || commentary.state === "Running";
+  if (typeof commentary.localVision === "boolean") {
+    commentaryStartBtn.dataset.localVision = String(commentary.localVision);
+    commentaryStartBtn.textContent = commentary.localVision ? "ローカル画像AIで実況開始" : "実況開始";
+  }
   commentaryStopBtn.disabled = commentaryBusy || (commentary.state !== "Running" && commentary.state !== "Faulted");
 
   const commentaryParts = [];
+  if (commentaryStartBtn.dataset.localVision === "true") commentaryParts.push("ローカル画像AI・変化検出中は毎秒2回取得、3枚を比較（外部送信なし）");
   if (commentary.window) commentaryParts.push(`対象: ${commentary.window}`);
   if (commentary.startedAt) commentaryParts.push(`開始: ${formatTime(commentary.startedAt)}`);
   const commentaryUsage = formatUsage(commentary.llmUsage);
@@ -571,7 +576,8 @@ commentaryStartBtn.addEventListener("click", async () => {
     return;
   }
   const game = commentaryGameInput.value.trim();
-  await api.post("/api/commentary/start", game ? { window, game } : { window });
+  const localVision = commentaryStartBtn.dataset.localVision === "true";
+  await api.post("/api/commentary/start", { window, game: game || null, localVision });
   refreshStatus();
 });
 

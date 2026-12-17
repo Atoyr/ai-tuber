@@ -33,6 +33,10 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
     private readonly IDirect3DDevice _device;
     private readonly WindowFinder.Target _target;
     private readonly int _maxWidth;
+    private Direct3D11CaptureFramePool? _pool;
+    private GraphicsCaptureSession? _session;
+    private Windows.Graphics.SizeInt32 _size;
+    private TaskCompletionSource<Direct3D11CaptureFrame>? _waiting;
     private bool _disposed;
 
     public string TargetTitle { get; }
@@ -64,48 +68,81 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
     /// 呼び出し元 (CommentaryLoop) は SynchronizationContext の無いスレッドプール上で動くためデッドロックしない。
     /// </remarks>
     public byte[] CaptureJpeg()
+        => CaptureAsync(false, CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>連続サンプリング用。セッションを再利用し、要求後の次の1枚だけをコピーする。</summary>
+    public Task<byte[]> SampleAsync(CancellationToken ct) => CaptureAsync(true, ct);
+
+    private async Task<byte[]> CaptureAsync(bool continuous, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _target.Validate();
-        var jpeg = CaptureJpegAsync().GetAwaiter().GetResult();
-        _target.Validate();
-        return jpeg;
-    }
-
-    private async Task<byte[]> CaptureJpegAsync()
-    {
-        // フレームプールとセッションはキャプチャごとに作る。12秒間隔 (CAPTURE_INTERVAL_SEC) では
-        // オーバーヘッドが無視でき、対象ウィンドウのリサイズにも自然に追従できる。
-        using var framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
-            _device, DirectXPixelFormat.B8G8R8A8UIntNormalized, numberOfBuffers: 2, _item.Size);
-        using var session = framePool.CreateCaptureSession(_item);
-
-        var frameArrived = new TaskCompletionSource<Direct3D11CaptureFrame>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        framePool.FrameArrived += (pool, _) =>
+        var next = new TaskCompletionSource<Direct3D11CaptureFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
         {
-            var frame = pool.TryGetNextFrame();
-            if (frame is not null && !frameArrived.TrySetResult(frame))
+            ct.ThrowIfCancellationRequested();
+            _target.Validate();
+            var size = _item.Size;
+            bool start = _pool is null || size.Width != _size.Width || size.Height != _size.Height;
+            if (start)
             {
-                frame.Dispose(); // 最初の1枚だけ使う。以降は捨てる
+                CloseSession();
+                _size = size;
+                _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(
+                    _device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size);
+                _session = _pool.CreateCaptureSession(_item);
+                _pool.FrameArrived += ReceiveFrame;
             }
-        };
-
-        session.StartCapture();
-
-        var completed = await Task.WhenAny(frameArrived.Task, Task.Delay(FrameTimeout));
-        if (completed != frameArrived.Task)
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(FrameTimeout);
+            using var registration = timeout.Token.Register(() => next.TrySetCanceled(timeout.Token));
+            Volatile.Write(ref _waiting, next);
+            if (start) _session!.StartCapture();
+            using var frame = await next.Task.ConfigureAwait(false);
+            using var bitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(
+                frame.Surface, BitmapAlphaMode.Premultiplied);
+            var jpeg = await EncodeJpegAsync(bitmap, _maxWidth).ConfigureAwait(false);
+            _target.Validate();
+            ct.ThrowIfCancellationRequested();
+            return jpeg;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            CloseSession();
             throw new InvalidOperationException(
                 $"WGC のフレームが {FrameTimeout.TotalSeconds} 秒以内に届きませんでした " +
                 $"(対象: '{TargetTitle}')。ウィンドウが最小化されていませんか?");
         }
+        catch
+        {
+            CloseSession();
+            throw;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _waiting, null, next);
+            if (!continuous) CloseSession();
+        }
+    }
 
-        using Direct3D11CaptureFrame capturedFrame = await frameArrived.Task;
-        using var bitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(
-            capturedFrame.Surface, BitmapAlphaMode.Premultiplied);
+    private void ReceiveFrame(Direct3D11CaptureFramePool pool, object args)
+    {
+        if (!ReferenceEquals(pool, _pool)) return;
+        var pending = Volatile.Read(ref _waiting);
+        try
+        {
+            var frame = pool.TryGetNextFrame();
+            if (frame is not null && pending?.TrySetResult(frame) != true) frame.Dispose();
+        }
+        catch (Exception ex) { pending?.TrySetException(ex); }
+    }
 
-        return await EncodeJpegAsync(bitmap, _maxWidth);
+    private void CloseSession()
+    {
+        if (_pool is not null) _pool.FrameArrived -= ReceiveFrame;
+        _session?.Dispose();
+        _session = null;
+        _pool?.Dispose();
+        _pool = null;
     }
 
     /// <summary>
@@ -156,6 +193,7 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
             return;
         }
         _disposed = true;
+        CloseSession();
         _device.Dispose();
     }
 }

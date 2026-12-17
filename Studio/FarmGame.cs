@@ -80,13 +80,15 @@ public sealed class FarmGame
 
     public GameSnapshot Snapshot() { lock (gate) return state.Snapshot(); }
 
-    public static ISynthesizer LocalSynthesizer(string address)
+    public static ISynthesizer LocalSynthesizer(string address) => new VoicevoxSynthesizer(LocalVoicevox(address));
+
+    internal static VoicevoxClient LocalVoicevox(string address)
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out var url) ||
             url.Scheme != "http" || url.Host is not ("127.0.0.1" or "localhost" or "[::1]") ||
             url.UserInfo.Length != 0 || url.AbsolutePath != "/" || url.Query.Length + url.Fragment.Length != 0)
-            throw new LiveSessionHostException(400, "牧場の実況にはローカルの VOICEVOX を指定してください。");
-        return new VoicevoxSynthesizer(new VoicevoxClient(url.AbsoluteUri, LocalHttp));
+            throw new LiveSessionHostException(400, "ローカルの VOICEVOX を指定してください。");
+        return new VoicevoxClient(url.AbsoluteUri, LocalHttp);
     }
 
     public void MapFarm(WebApplication app, EventBroker broker, SessionCoordinator coordinator,
