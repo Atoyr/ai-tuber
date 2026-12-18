@@ -53,7 +53,10 @@ var guard = new StudioRequestGuard(port);
 var coordinator = SessionCoordinator.WithSpeechLock(dataRoot);
 
 bool localVision = args.Contains("--local-vision");
-var audioDependencies = new SessionDependencies(broker.PublishLevel)
+var audioDependencies = new SessionDependencies(broker.PublishLevel, speechEvent =>
+{
+    if (SseEventMapper.Map(speechEvent, synced: true) is { } sse) broker.Publish(sse);
+})
 {
     CreateLocalVisionClient = localVision
         ? () => Environment.GetEnvironmentVariable("LLAMA_API_KEY") is { Length: > 0 } key
@@ -64,9 +67,11 @@ var audioDependencies = new SessionDependencies(broker.PublishLevel)
 
 // LiveEvent → SSE。SessionStateChanged は state イベントとして別経路で合成して流す
 StudioStateNotifier? notifier = null;
+LiveSessionHost? liveHostRef = null;
 var liveHost = new LiveSessionHost(settingsStore, liveEvent =>
 {
-    var sseEvent = SseEventMapper.Map(liveEvent);
+    bool synced = liveHostRef?.IsSyncedSpeech == true;
+    var sseEvent = SseEventMapper.Map(liveEvent, synced);
     if (sseEvent is not null)
     {
         broker.Publish(sseEvent);
@@ -76,13 +81,14 @@ var liveHost = new LiveSessionHost(settingsStore, liveEvent =>
         notifier?.PublishIfChanged();
     }
 }, coordinator, audioDependencies);
-// ゲーム実況イベント → SSE (発話は commentary、診断は log、状態変化は state)
+liveHostRef = liveHost;
+// ゲーム実況イベント → SSE (字幕・表情は subtitle/subtitle-end、発話ログは synced commentary)
 var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
 {
     switch (commentaryEvent)
     {
         case CommentarySpoken spoken:
-            broker.Publish(SseEventMapper.Commentary(spoken.At, spoken.Text));
+            broker.Publish(SseEventMapper.Commentary(spoken.At, spoken.Text, synced: true));
             break;
         case CommentaryLogMessage log:
             broker.Publish(SseEventMapper.Log(log.At, log.Level, log.Message));

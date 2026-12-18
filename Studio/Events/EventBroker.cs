@@ -29,13 +29,25 @@ public sealed class EventBroker
 
     public void PublishLevel(float level)
     {
+        long sequence;
+        (string Id, int Segment)? speech;
+        Subscriber[] targets;
         lock (_lock)
         {
-            PublishTransient(new SseEvent("audio-level", System.Text.Json.JsonSerializer.Serialize(new
-            {
-                level, sequence = ++_levelSequence, at = DateTimeOffset.UtcNow,
-                utteranceId = _speech?.Id, segment = _speech?.Segment
-            })));
+            sequence = ++_levelSequence;
+            speech = _speech;
+            targets = _subscribers.ToArray();
+        }
+        if (targets.Length == 0) return;
+        var sseEvent = new SseEvent("audio-level", System.Text.Json.JsonSerializer.Serialize(new
+        {
+            level, sequence, at = DateTimeOffset.UtcNow,
+            utteranceId = speech?.Id, segment = speech?.Segment
+        }));
+        foreach (var channel in targets)
+        {
+            Interlocked.Exchange(ref channel.Level, sseEvent);
+            channel.Ready.Writer.TryWrite(true);
         }
     }
 

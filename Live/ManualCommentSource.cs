@@ -6,13 +6,20 @@ namespace Medoz.Live;
 /// (外部から Enqueue されるのを待つだけ)。console モードや Studio のテストコメント注入に使う。
 /// キューは上限付き (<see cref="BoundedCommentQueue"/>): 超過分は古いものから破棄し、件数を数える。
 /// </summary>
-public sealed class ManualCommentSource : ICommentSource, IDropCounter
+public sealed class ManualCommentSource : ICommentSource, IDropCounter, ICommentArrivalNotifier
 {
     private readonly BoundedCommentQueue _queue;
 
     public ManualCommentSource(int capacity = BoundedCommentQueue.DefaultCapacity)
     {
         _queue = new BoundedCommentQueue(capacity);
+    }
+
+    /// <inheritdoc />
+    public event Action? CommentArrived
+    {
+        add => _queue.CommentArrived += value;
+        remove => _queue.CommentArrived -= value;
     }
 
     /// <summary>コメントを1件積む (スレッドセーフ)。空の本文は破棄して false。</summary>

@@ -19,7 +19,7 @@ namespace Medoz.Live;
 /// <see cref="TryParseComment"/> / <see cref="IsPing"/> / <see cref="NormalizeChannel"/>) に
 /// 分離してあり、ここがユニットテストの主対象。
 /// </summary>
-public class TwitchCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics
+public class TwitchCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics, ICommentArrivalNotifier
 {
     private const string Host = "irc.chat.twitch.tv";
     private const int Port = 6697;
@@ -34,6 +34,13 @@ public class TwitchCommentSource : ICommentSource, IDropCounter, ICommentSourceD
 
     private readonly BoundedCommentQueue _queue = new();
     private Task? _worker;
+
+    /// <inheritdoc />
+    public event Action? CommentArrived
+    {
+        add => _queue.CommentArrived += value;
+        remove => _queue.CommentArrived -= value;
+    }
 
     /// <param name="channelOrUrl">チャンネル名 (素の名前 / <c>#name</c> / <c>twitch.tv/name</c> URL のいずれでも可)</param>
     /// <param name="connectionFactory">

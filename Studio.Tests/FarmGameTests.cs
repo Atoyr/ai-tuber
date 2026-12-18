@@ -22,6 +22,9 @@ public sealed class FarmGameTests
         Assert.Contains("プリンを選んで完成", new FarmState(13, 4095, 1, "pudding").Snapshot().Description);
         var check = new FarmState(1, 1, 0).Snapshot().AcceptCommentary!;
         Assert.True(check("一個目を収穫！あと１１個だね。"));
+        Assert.True(check("全部で12個集めるよ！今1個目。"));
+        Assert.True(check("全12個中1個とれたね。"));
+        Assert.False(check("全部で15個集めるよ！"));
         Assert.False(check("12個集めたんだね!"));
         Assert.False(check("十二個も収穫したよ。"));
         Assert.False(check("あと一個だね！"));
@@ -59,5 +62,13 @@ public sealed class FarmGameTests
         var state = new FarmState();
         Assert.Null(state.Play("pick", tile));
         Assert.Null(state.Play("任意の文字列", 0));
+    }
+
+    [Fact]
+    public void VaryOpeningRemovesRepeatedShortOpeningRegardlessOfPersona()
+    {
+        var history = new[] { new MultiLLMClient.ChatMessage("assistant", "わあ、おおきなかぼちゃ！") };
+        Assert.Equal("またみつけたね！", Unified.FarmAiClient.VaryOpening("わあ、またみつけたね！", history));
+        Assert.Equal("おっ、あたらしい発見！", Unified.FarmAiClient.VaryOpening("おっ、あたらしい発見！", history));
     }
 }

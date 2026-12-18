@@ -57,6 +57,9 @@ public class ModerationFilter
         @"\bbearer\s*[a-z0-9._~+/\-]{8,}", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly Regex PricePattern = new(
         @"(?<=\d個)@[0-9,]+円", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex KanaShinePattern = new(
+        @"(?:^|[\s、。!！?？・,.\-\u3000])(?:しね|シネ)(?:よ|ば|や|っ|ー|[\s、。!！?？・,.\-\u3000]|$)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     public ModerationFilter(IEnumerable<string> bannedWords)
     {
@@ -97,6 +100,7 @@ public class ModerationFilter
         {
             return direct;
         }
+        string nfkc = text.Normalize(NormalizationForm.FormKC);
         string normalized = Normalize(text);
         string compact = new(normalized.Where(c => !char.IsPunctuation(c) && !char.IsSymbol(c)).ToArray());
         for (int i = 0; i < _normalizedBannedWords.Count; i++)
@@ -104,7 +108,8 @@ public class ModerationFilter
             if (_normalizedBannedWords[i].Length > 0 &&
                 (normalized.Contains(_normalizedBannedWords[i], StringComparison.Ordinal) ||
                  compact.Contains(_normalizedBannedWords[i], StringComparison.Ordinal) ||
-                 (_normalizedBannedWords[i] == "死ね" && compact is "しね" or "シネ")))
+                 (_normalizedBannedWords[i] == "死ね" &&
+                  (compact is "しね" or "シネ" or "しねよ" or "シネヨ" || KanaShinePattern.IsMatch(nfkc)))))
             {
                 return _bannedWords[i];
             }
