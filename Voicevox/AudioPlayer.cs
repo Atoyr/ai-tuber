@@ -9,16 +9,20 @@ namespace Medoz.Voicevox;
 /// </summary>
 public class AudioPlayer : IDisposable
 {
+    public const int DefaultLatencyMs = 60;
+
     private readonly MMDevice _device;
     private readonly object _gate = new();
     private bool _disposed, _playing;
     private readonly Action<float>? _onLevel;
+    private readonly int _latencyMs;
 
     public string DeviceName => _device.FriendlyName;
 
-    public AudioPlayer(string deviceNameFragment, Action<float>? onLevel = null)
+    public AudioPlayer(string deviceNameFragment, Action<float>? onLevel = null, int latencyMs = DefaultLatencyMs)
     {
         _onLevel = onLevel;
+        _latencyMs = Math.Clamp(latencyMs, 20, 500);
         if (string.IsNullOrEmpty(deviceNameFragment))
         {
             throw new ArgumentNullException(nameof(deviceNameFragment), "Device name fragment cannot be null or empty");
@@ -102,7 +106,7 @@ public class AudioPlayer : IDisposable
     {
         using var stream = new MemoryStream(wavData);
         using var reader = new WaveFileReader(stream);
-        using var output = new WasapiOut(_device, AudioClientShareMode.Shared, false, 200);
+        using var output = new WasapiOut(_device, AudioClientShareMode.Shared, false, _latencyMs);
 
         var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         output.PlaybackStopped += (_, e) =>
@@ -122,7 +126,9 @@ public class AudioPlayer : IDisposable
         output.Play();
         onStarted?.Invoke();
         using var levelCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        Task? levelTask = _onLevel is null ? null : PlaybackLevel.RunAsync(wavData, _onLevel, levelCts.Token);
+        Task? levelTask = _onLevel is null
+            ? null
+            : PlaybackLevel.RunAsync(wavData, _onLevel, levelCts.Token, TimeSpan.FromMilliseconds(_latencyMs));
         try
         {
             using (cancellationToken.Register(() => output.Stop()))

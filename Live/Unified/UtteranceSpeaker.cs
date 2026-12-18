@@ -108,7 +108,8 @@ public sealed partial class UtteranceSpeaker
                     _raise(new SubtitleStarted(DateTimeOffset.Now, utteranceId, p.Index, p.Segment.Text, emotion));
                     break;
                 case PlaybackPhase.Completed:
-                    _avatar.OnPlaybackEnded();
+                    // 連続する文の合間で neutral に戻して表情がちらつかないよう、最終文の完了時のみ終了通知する
+                    if (p.Index == segments.Count - 1) _avatar.OnPlaybackEnded();
                     _raise(new SubtitleEnded(DateTimeOffset.Now, utteranceId, p.Index, "completed"));
                     break;
                 case PlaybackPhase.Cancelled:

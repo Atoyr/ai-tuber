@@ -62,6 +62,7 @@ const state = {
   blink: true,
   mouseTrack: !isObs,
   sseMouth: 0,
+  smoothSseMouth: 0,
   testMouthUntil: 0,
   blinkValue: 1,
   nextBlinkAt: performance.now() + 2600,
@@ -417,7 +418,12 @@ function startLoop() {
     const headZ = idleOn ? Math.sin(t * 0.85 + 0.4) * 0.65 + Math.sin(t * 0.37) * 0.35 : 0;
     const hairLag = idleOn ? Math.sin(t * 0.85 - 0.15) * 0.55 + Math.sin(t * 1.7 + 0.3) * 0.15 : 0;
 
-    // 5. Lip-sync test wave
+    // 5. Lip-sync smoothing (fast attack, softer release) & test wave
+    const mouthSpeed = state.sseMouth > state.smoothSseMouth ? 26 : 16;
+    const mouthRate = 1 - Math.exp(-mouthSpeed * dt);
+    state.smoothSseMouth += (state.sseMouth - state.smoothSseMouth) * mouthRate;
+    if (state.sseMouth === 0 && state.smoothSseMouth < 0.002) state.smoothSseMouth = 0;
+
     let testMouth = 0;
     if (now < state.testMouthUntil) {
       const u = (state.testMouthUntil - now) / 1000;
@@ -453,7 +459,7 @@ function startLoop() {
       } else if (id === 'ParamEyeROpen') {
         v = smileR > 0.5 ? v : v * state.blinkValue;
       } else if (id === 'ParamMouthOpenY') {
-        v = clamp(Math.max(v, state.sseMouth, testMouth), min, max);
+        v = clamp(Math.max(v, state.smoothSseMouth, testMouth), min, max);
       }
 
       model.setParameter(id, v);

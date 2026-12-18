@@ -178,6 +178,7 @@ public sealed class CommentarySessionHost : IAsyncDisposable
                 // Never fall back to a saved cloud provider when the local server is unavailable.
                 chatClient = localVision();
                 effective = effective with { LlmProvider = "local", LlmModel = LocalVisionClient.Model };
+                AttachUsage(chatClient, "local", LocalVisionClient.Model, text => Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn", text)));
             }
             else
             {

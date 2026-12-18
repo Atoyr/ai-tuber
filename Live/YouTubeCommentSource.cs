@@ -14,7 +14,7 @@ namespace Medoz.Live;
 /// クォータ配慮のため liveChatMessages.list が返す pollingIntervalMillis に従って待機し、
 /// nextPageToken を引き継いでポーリングする。
 /// </summary>
-public class YouTubeCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics
+public class YouTubeCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics, ICommentArrivalNotifier
 {
     private const string ApiBase = "https://www.googleapis.com/youtube/v3/";
 
@@ -30,6 +30,13 @@ public class YouTubeCommentSource : ICommentSource, IDropCounter, ICommentSource
 
     private readonly BoundedCommentQueue _queue = new();
     private Task? _worker;
+
+    /// <inheritdoc />
+    public event Action? CommentArrived
+    {
+        add => _queue.CommentArrived += value;
+        remove => _queue.CommentArrived -= value;
+    }
 
     /// <summary>1ページ分の取得結果</summary>
     public record ChatPage(IReadOnlyList<Comment> Comments, string? NextPageToken, int PollingIntervalMillis);

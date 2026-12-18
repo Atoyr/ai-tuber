@@ -47,3 +47,12 @@ public interface ICommentSourceDiagnostics
 {
     event Action<CommentSourceNotice>? Notice;
 }
+
+/// <summary>
+/// 新規コメント到着を通知できるコメントソース。
+/// 待機中の配信ループを即座に起床させ、応答遅延を下げるために使う。
+/// </summary>
+public interface ICommentArrivalNotifier
+{
+    event Action? CommentArrived;
+}

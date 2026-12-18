@@ -1,5 +1,7 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using Medoz.MultiLLMClient;
 
 namespace Medoz.Studio.Commentary;
@@ -22,7 +24,25 @@ internal sealed record SceneSample(TimeSpan At, byte[] Jpeg, Size Size, Color[] 
                 GraphicsUnit.Pixel);
         }
         var pixels = new Color[Width * Height];
-        for (int i = 0; i < pixels.Length; i++) pixels[i] = thumbnail.GetPixel(i % Width, i / Width);
+        var rect = new Rectangle(0, 0, Width, Height);
+        var data = thumbnail.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = Math.Abs(data.Stride);
+            var raw = new byte[stride * Height];
+            Marshal.Copy(data.Scan0, raw, 0, raw.Length);
+            for (int y = 0; y < Height; y++)
+            {
+                int row = y * stride;
+                int dst = y * Width;
+                for (int x = 0; x < Width; x++)
+                {
+                    int off = row + x * 4;
+                    pixels[dst + x] = Color.FromArgb(raw[off + 3], raw[off + 2], raw[off + 1], raw[off]);
+                }
+            }
+        }
+        finally { thumbnail.UnlockBits(data); }
         return new(at, jpeg, source.Size, pixels);
     }
 
@@ -80,7 +100,8 @@ internal sealed class SceneChanges
         if (_samples.Count < 3) return null;
         var now = _samples[^1].Frame;
         double elapsed = _last is null ? double.PositiveInfinity : (now.At - _last.At).TotalSeconds;
-        if (elapsed < 10) return null;
+        double minCooldown = Math.Min(10, Math.Max(1, intervalSeconds));
+        if (elapsed < minCooldown) return null;
 
         // 最後の1枚は変化後を確かめるために残す。古い変化や既に扱った場面は選ばない。
         int peak = -1;

@@ -406,13 +406,15 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
     public void ApplyImmediate(ImmediatePatch patch)
     {
         UnifiedSession? session;
+        bool farm;
         lock (_lock)
         {
             session = _session;
+            farm = _farm;
         }
         session?.UpdateOptions(o => o with
         {
-            TickSec = patch.CommentBatchSec ?? o.TickSec,
+            TickSec = patch.CommentBatchSec is { } batch ? (farm ? Math.Min(0.8, batch) : batch) : o.TickSec,
             SpeakerId = patch.SpeakerId ?? o.SpeakerId,
             Paused = patch.Paused ?? o.Paused,
             CaptureIntervalSec = patch.CaptureIntervalSec ?? o.CaptureIntervalSec,

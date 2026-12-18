@@ -37,6 +37,9 @@ public sealed class BoundedCommentQueue : IDropCounter
 
     public long DroppedCount => Interlocked.Read(ref _dropped);
 
+    /// <summary>新規コメントが受理された直後に発火する。</summary>
+    public event Action? CommentArrived;
+
     public int Count
     {
         get { lock (_lock) { return _queue.Count; } }
@@ -72,6 +75,7 @@ public sealed class BoundedCommentQueue : IDropCounter
                 Interlocked.Increment(ref _dropped);
             }
         }
+        try { CommentArrived?.Invoke(); } catch { /* 通知先の例外で受信を止めない */ }
         return true;
     }
 

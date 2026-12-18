@@ -140,4 +140,22 @@ public class SceneChangesTests
         Assert.Contains("history", parts[6].GetProperty("text").GetString());
         Assert.Throws<ArgumentException>(() => LocalVisionClient.CreateRequest("test", "", [frames[1], frames[0], frames[2]], "", 100));
     }
+
+    [Fact]
+    public void ShortIntervalRespectedForFastChangeCooldown()
+    {
+        var scenes = new SceneChanges();
+        for (int i = 0; i <= 11; i++)
+        {
+            scenes.Add(Frame(i, i == 11 ? 70 : 0));
+            var turn = scenes.Select(5);
+            if (i == 2) Assert.NotNull(turn);
+            else Assert.Null(turn);
+        }
+        // Tick 12 is 5.0s after tick 2 (>= intervalSeconds 5s, well under 10s), confirming the peak at tick 11.
+        scenes.Add(Frame(12));
+        var next = scenes.Select(5);
+        Assert.NotNull(next);
+        Assert.Equal("変化", next!.Reason);
+    }
 }

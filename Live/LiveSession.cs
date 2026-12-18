@@ -42,7 +42,10 @@ public sealed class LiveSession : IAsyncDisposable
     private readonly LiveSessionLimits _limits;
 
     private readonly object _optionsLock = new();
+    private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly LiveSessionOptions _options;
+    private long _utteranceSeq;
+    private int _disposed;
 
     // 感情スタイルマップは SpeakerId / EmotionStyleIds が変わったときだけ作り直す
     private EmotionStyleMap? _styleMap;
@@ -114,6 +117,7 @@ public sealed class LiveSession : IAsyncDisposable
         {
             mutate(_options);
         }
+        SignalWake();
     }
 
     /// <summary>配信ループを実行する。ct のキャンセルでループを抜け、配信メモを保存して終了する。</summary>
@@ -147,13 +151,21 @@ public sealed class LiveSession : IAsyncDisposable
         var topicsLog = new List<string>();       // 配信メモ用の発話ログ
         var lastActivity = DateTime.UtcNow;
         Exception? fault = null;
+        if (_source is ICommentArrivalNotifier arrivalNotifier)
+        {
+            arrivalNotifier.CommentArrived += SignalWake;
+        }
 
         try
         {
             while (!ct.IsCancellationRequested)
             {
                 LiveSessionOptions snap = SnapshotOptions();
-                await Task.Delay(snap.CommentBatchInterval, ct);
+                bool woken = await _wake.WaitAsync(snap.CommentBatchInterval, ct);
+                if (woken && !snap.Paused && snap.CommentBatchSec > 0.2)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
+                }
 
                 if (snap.Paused)
                 {
@@ -212,6 +224,10 @@ public sealed class LiveSession : IAsyncDisposable
         }
         finally
         {
+            if (_source is ICommentArrivalNotifier n)
+            {
+                n.CommentArrived -= SignalWake;
+            }
             SetState(SessionState.Stopping);
             await SaveStreamNoteAsync(topicsLog);
             SetState(fault is null ? SessionState.Stopped : SessionState.Faulted);
@@ -261,6 +277,8 @@ public sealed class LiveSession : IAsyncDisposable
             if (!_filter.Check(finalText, ModerationPurpose.LiveSpeech).Allowed ||
                 segments.Any(s => !_filter.Check(s.Segment.Text, ModerationPurpose.LiveSpeech).Allowed))
                 throw new FilterViolationException("");
+            string utteranceId = $"live-{Interlocked.Increment(ref _utteranceSeq)}";
+            var startedIndices = new HashSet<int>();
             var started = new StringBuilder();
             async IAsyncEnumerable<SpeechSegment> Approved()
             {
@@ -271,7 +289,26 @@ public sealed class LiveSession : IAsyncDisposable
             {
                 await _ttsPipeline.RunAsync(Approved(), p =>
                 {
-                    if (p.Phase == PlaybackPhase.Started) started.Append(p.Segment.Text);
+                    string emotion = p.Index < segments.Count ? segments[p.Index].Emotion : AvatarSync.Neutral;
+                    switch (p.Phase)
+                    {
+                        case PlaybackPhase.Started:
+                            started.Append(p.Segment.Text);
+                            startedIndices.Add(p.Index);
+                            Raise(new SubtitleStarted(DateTimeOffset.Now, utteranceId, p.Index, p.Segment.Text, emotion));
+                            break;
+                        case PlaybackPhase.Completed:
+                            Raise(new SubtitleEnded(DateTimeOffset.Now, utteranceId, p.Index, "completed"));
+                            break;
+                        case PlaybackPhase.Cancelled:
+                        case PlaybackPhase.Failed:
+                            if (startedIndices.Contains(p.Index))
+                            {
+                                Raise(new SubtitleEnded(DateTimeOffset.Now, utteranceId, p.Index,
+                                    p.Phase == PlaybackPhase.Cancelled ? "cancelled" : "failed"));
+                            }
+                            break;
+                    }
                 }, turnCts.Token);
             }
             catch (Exception) when (started.Length > 0 && !ct.IsCancellationRequested)
@@ -359,14 +396,19 @@ public sealed class LiveSession : IAsyncDisposable
                     try { await enumerator.DisposeAsync(); } catch { }
                 }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).Unwrap();
             }
-            else await enumerator.DisposeAsync().AsTask().WaitAsync(ct);
+            else
+            {
+                try { await enumerator.DisposeAsync(); } catch { }
+            }
         }
     }
 
-    private static async IAsyncEnumerable<string> SingleAsync(string text)
+    private void SignalWake()
     {
-        await Task.CompletedTask;
-        yield return text;
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try { if (_wake.CurrentCount == 0) _wake.Release(); }
+        catch (SemaphoreFullException) { }
+        catch (ObjectDisposedException) { }
     }
 
     // 配信メモを生成して SharedMemory に保存する (発話ログ末尾50件を要約)。topicsLog が空なら何もしない。
@@ -496,10 +538,22 @@ public sealed class LiveSession : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        // コメントソースは RunAsync 内で Start する = このセッションが所有するので破棄する
-        return _source.StopAsync();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_source is ICommentArrivalNotifier arrivalNotifier)
+        {
+            arrivalNotifier.CommentArrived -= SignalWake;
+        }
+        try
+        {
+            // コメントソースは RunAsync 内で Start する = このセッションが所有するので破棄する
+            await _source.StopAsync();
+        }
+        finally
+        {
+            _wake.Dispose();
+        }
     }
 }
 

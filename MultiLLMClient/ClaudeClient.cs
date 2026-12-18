@@ -12,16 +12,17 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
     private static readonly HttpClient DefaultHttp = new();
     private readonly HttpClient _httpClient;
     private readonly string _apiKey;
+    private readonly bool _enablePromptCache;
     private string _model { get; set; }
     private readonly string _apiEndpoint = "https://api.anthropic.com/v1/messages";
 
-    public ClaudeClient(string apiKey, string modelName = "claude-sonnet-4-6")
-        : this(apiKey, modelName, DefaultHttp)
+    public ClaudeClient(string apiKey, string modelName = "claude-sonnet-4-6", bool enablePromptCache = true)
+        : this(apiKey, modelName, DefaultHttp, enablePromptCache)
     {
     }
 
     // テストから HttpClient (モックハンドラ) を注入するためのコンストラクタ
-    public ClaudeClient(string apiKey, string modelName, HttpClient httpClient)
+    public ClaudeClient(string apiKey, string modelName, HttpClient httpClient, bool enablePromptCache = true)
     {
         if(string.IsNullOrEmpty(apiKey))
         {
@@ -30,6 +31,7 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
         _apiKey = apiKey;
         _model = modelName;
         _httpClient = httpClient;
+        _enablePromptCache = enablePromptCache;
     }
 
     private HttpRequestMessage Request(HttpMethod method, string url, HttpContent? content = null)
@@ -292,11 +294,22 @@ public class ClaudeClient : ILLMClient, IChatClient, ILlmUsageReporter
 
     private string BuildRequestJson(string system, object[] messages, int maxTokens, bool stream)
     {
+        object systemField = _enablePromptCache && !string.IsNullOrEmpty(system)
+            ? new object[]
+            {
+                new
+                {
+                    type = "text",
+                    text = system,
+                    cache_control = new { type = "ephemeral" },
+                }
+            }
+            : system;
         var requestObject = new Dictionary<string, object?>
         {
             ["model"] = _model,
             ["messages"] = messages,
-            ["system"] = system,
+            ["system"] = systemField,
             ["max_tokens"] = maxTokens,
         };
         if (stream)

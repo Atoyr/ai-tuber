@@ -106,6 +106,7 @@ public sealed class UnifiedSession : IAsyncDisposable
     private readonly int _replyMaxTokens;
     private readonly int _commentaryMaxTokens;
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _wake = new(0, 1);
     private UnifiedSessionOptions _options;
     private TopicSelector? _selector;
     private long _turns;
@@ -183,6 +184,15 @@ public sealed class UnifiedSession : IAsyncDisposable
             selector = _selector;
         }
         selector?.UpdateOptions(updated.Topics);
+        SignalWake();
+    }
+
+    private void SignalWake()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try { if (_wake.CurrentCount == 0) _wake.Release(); }
+        catch (SemaphoreFullException) { }
+        catch (ObjectDisposedException) { }
     }
 
     /// <summary>観測値。</summary>
@@ -215,6 +225,10 @@ public sealed class UnifiedSession : IAsyncDisposable
         {
             diagnostics.Notice += OnSourceNotice;
         }
+        if (_source is ICommentArrivalNotifier arrivalNotifier)
+        {
+            arrivalNotifier.CommentArrived += SignalWake;
+        }
         try
         {
             await _source.StartAsync(ct);
@@ -222,12 +236,14 @@ public sealed class UnifiedSession : IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             if (_source is ICommentSourceDiagnostics d) d.Notice -= OnSourceNotice;
+            if (_source is ICommentArrivalNotifier n) n.CommentArrived -= SignalWake;
             SetState(SessionState.Stopped);
             return;
         }
         catch
         {
             if (_source is ICommentSourceDiagnostics d) d.Notice -= OnSourceNotice;
+            if (_source is ICommentArrivalNotifier n) n.CommentArrived -= SignalWake;
             SetState(SessionState.Faulted);
             throw;
         }
@@ -252,13 +268,25 @@ public sealed class UnifiedSession : IAsyncDisposable
         var screenHistory = new List<string>();
         var topicsLog = new List<string>();
         long? lastGameRevision = null;
+        bool lastDecisionWasIdle = false;
         Exception? fault = null;
         try
         {
+            IngestComments(selector);
             while (!ct.IsCancellationRequested)
             {
                 UnifiedSessionOptions snap = Snapshot();
-                await Task.Delay(TimeSpan.FromSeconds(Math.Max(0.01, snap.TickSec)), ct);
+                bool shouldWait = snap.Paused || lastDecisionWasIdle || selector.Counters.Pending == 0;
+                if (shouldWait)
+                {
+                    var tick = TimeSpan.FromSeconds(Math.Max(0.01, snap.TickSec));
+                    bool woken = await _wake.WaitAsync(tick, ct);
+                    // 同時到着したコメントを軽く束ねる (本番の長い TickSec 時のみ 100ms 待機)
+                    if (woken && !snap.Paused && snap.TickSec > 0.2)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
+                    }
+                }
 
                 // 発話中に届いたコメントもここで取り込み、鮮度を再判定する (割り込みはしない)
                 IngestComments(selector);
@@ -272,8 +300,10 @@ public sealed class UnifiedSession : IAsyncDisposable
                 ReportCounters(selector); // Decide also expires candidates, including when no turn is selected.
                 if (decision.Kind is TopicKind.None or TopicKind.Paused)
                 {
+                    lastDecisionWasIdle = true;
                     continue;
                 }
+                lastDecisionWasIdle = false;
 
                 string turnId = $"t{Interlocked.Increment(ref _turns)}";
                 Raise(new TopicSelected(DateTimeOffset.Now, turnId, decision.Kind, decision.EventIds, decision.Reason));
@@ -312,6 +342,10 @@ public sealed class UnifiedSession : IAsyncDisposable
             if (_source is ICommentSourceDiagnostics d)
             {
                 d.Notice -= OnSourceNotice;
+            }
+            if (_source is ICommentArrivalNotifier n)
+            {
+                n.CommentArrived -= SignalWake;
             }
             if (_memory is not null) await SaveStreamNoteAsync(topicsLog);
             SetState(fault is null ? SessionState.Stopped : SessionState.Faulted);
@@ -723,6 +757,7 @@ public sealed class UnifiedSession : IAsyncDisposable
         finally
         {
             await _source.StopAsync();
+            _wake.Dispose();
         }
     }
 }

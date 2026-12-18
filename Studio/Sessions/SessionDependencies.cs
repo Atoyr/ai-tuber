@@ -9,12 +9,43 @@ namespace Medoz.Studio.Sessions;
 /// <summary>ホストが所有する外部依存の生成。テストでは実機やネットワークを使わず差し替えられる。</summary>
 public sealed class SessionDependencies
 {
-    public SessionDependencies(Action<float>? onAudioLevel = null)
+    public SessionDependencies(Action<float>? onAudioLevel = null, Action<LiveEvent>? onSpeechEvent = null)
     {
         CreateAudioSink = device => new OwnedAudioSink(new AudioPlayer(device, onAudioLevel));
-        CreateSpeaker = (config, device, speakerId) => new VoicevoxSpeaker(
-            CreateLocalVisionClient is null ? new VoicevoxClient(config.VoicevoxUrl) : FarmGame.LocalVoicevox(config.VoicevoxUrl),
-            new AudioPlayer(device, onAudioLevel), speakerId, new EmotionStyleMap(speakerId, config.StylesFor(speakerId)));
+        CreateSpeaker = (config, device, speakerId) =>
+        {
+            var startedIndices = new HashSet<int>();
+            var gate = new object();
+            return new VoicevoxSpeaker(
+                CreateLocalVisionClient is null ? new VoicevoxClient(config.VoicevoxUrl) : FarmGame.LocalVoicevox(config.VoicevoxUrl),
+                new AudioPlayer(device, onAudioLevel),
+                speakerId,
+                new EmotionStyleMap(speakerId, config.StylesFor(speakerId)),
+                config.AllowedEmotions,
+                onSpeechEvent is null ? null : (playback, utteranceId, emotion) =>
+                {
+                    switch (playback.Phase)
+                    {
+                        case PlaybackPhase.Started:
+                            lock (gate) { startedIndices.Add(playback.Index); }
+                            onSpeechEvent(new SubtitleStarted(DateTimeOffset.Now, utteranceId, playback.Index, playback.Segment.Text, emotion));
+                            break;
+                        case PlaybackPhase.Completed:
+                            onSpeechEvent(new SubtitleEnded(DateTimeOffset.Now, utteranceId, playback.Index, "completed"));
+                            break;
+                        case PlaybackPhase.Cancelled:
+                        case PlaybackPhase.Failed:
+                            bool wasStarted;
+                            lock (gate) { wasStarted = startedIndices.Contains(playback.Index); }
+                            if (wasStarted)
+                            {
+                                onSpeechEvent(new SubtitleEnded(DateTimeOffset.Now, utteranceId, playback.Index,
+                                    playback.Phase == PlaybackPhase.Cancelled ? "cancelled" : "failed"));
+                            }
+                            break;
+                    }
+                });
+        };
     }
     public TimeSpan? StopResponseTimeout { get; init; }
     public Func<AppConfig> LoadConfig { get; init; } = AppConfig.LoadFromEnvironment;

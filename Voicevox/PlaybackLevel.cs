@@ -6,8 +6,13 @@ namespace Medoz.Voicevox;
 /// <summary>再生中の WAV の音量を短い間隔で通知する。音声そのものは通知しない。</summary>
 internal static class PlaybackLevel
 {
-    internal static async Task RunAsync(byte[] wav, Action<float> observer, CancellationToken ct)
+    internal static async Task RunAsync(byte[] wav, Action<float> observer, CancellationToken ct,
+        TimeSpan initialDelay = default)
     {
+        if (initialDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(initialDelay, ct);
+        }
         using var reader = new WaveFileReader(new MemoryStream(wav, writable: false));
         var samples = reader.ToSampleProvider();
         int count = Math.Max(1, samples.WaveFormat.SampleRate * samples.WaveFormat.Channels / 20);
