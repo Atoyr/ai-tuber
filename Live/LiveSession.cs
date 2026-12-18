@@ -39,6 +39,7 @@ public sealed class LiveSession : IAsyncDisposable
     private readonly int _historyTurns;
     private readonly bool _useStreaming;
     private readonly bool _lowLatencySpeech;
+    private readonly bool _speculativeTts;
     private readonly LiveSessionLimits _limits;
 
     private readonly object _optionsLock = new();
@@ -75,7 +76,8 @@ public sealed class LiveSession : IAsyncDisposable
                        Persona persona, ModerationFilter filter, SharedMemory memory,
                        ISynthesizer synthesizer, IAudioSink sink,
                        int historyTurns = 12, bool useStreaming = true,
-                       bool lowLatencySpeech = false, LiveSessionLimits? limits = null)
+                       bool lowLatencySpeech = false, LiveSessionLimits? limits = null,
+                       bool speculativeTts = false)
     {
         _options = options?.Clone() ?? throw new ArgumentNullException(nameof(options));
         _source = source ?? throw new ArgumentNullException(nameof(source));
@@ -87,6 +89,7 @@ public sealed class LiveSession : IAsyncDisposable
         _historyTurns = historyTurns;
         _useStreaming = useStreaming;
         _lowLatencySpeech = lowLatencySpeech && useStreaming;
+        _speculativeTts = speculativeTts && useStreaming && !_lowLatencySpeech;
         _limits = limits ?? new LiveSessionLimits();
         _ttsPipeline = new TtsPipeline(_synthesizer, _sink);
     }
@@ -99,10 +102,11 @@ public sealed class LiveSession : IAsyncDisposable
                        Persona persona, ModerationFilter filter, SharedMemory memory,
                        VoicevoxClient voicevox, AudioPlayer player,
                        int historyTurns = 12, bool useStreaming = true,
-                       bool lowLatencySpeech = false, LiveSessionLimits? limits = null)
+                       bool lowLatencySpeech = false, LiveSessionLimits? limits = null,
+                       bool speculativeTts = false)
         : this(options, source, persona, filter, memory,
                new VoicevoxSynthesizer(voicevox), new AudioPlayerSink(player), historyTurns, useStreaming,
-               lowLatencySpeech, limits)
+               lowLatencySpeech, limits, speculativeTts)
     {
     }
 
@@ -255,9 +259,16 @@ public sealed class LiveSession : IAsyncDisposable
                 return await RunLowLatencyTurnAsync(history, snap, turnCts.Token);
             }
 
-            // 安全優先: 応答全体を取得 → 全文審査 → 発話
+            // 安全優先: 応答全体を取得 → 全文審査 → 発話 (投機的 TTS 有効時は生成と合成を裏で重ね、審査合格後に即再生)
+            var styleMap = GetStyleMap(snap);
+            var allowedEmotions = snap.AllowedEmotions ?? snap.EmotionStyleIds.Keys.ToArray();
+            using SpeculativeTts? speculative = _speculativeTts
+                ? new SpeculativeTts(_synthesizer, styleMap, allowedEmotions, turnCts.Token,
+                    text => _filter.Check(text, ModerationPurpose.LiveSpeech).Allowed)
+                : null;
+
             string full = _useStreaming
-                ? await CollectAsync(_persona.GenerateStreamAsync(history, maxTokens: 200, turnCts.Token), turnCts.Token)
+                ? await CollectAsync(_persona.GenerateStreamAsync(history, maxTokens: 200, turnCts.Token), speculative, turnCts.Token)
                 : await _persona.GenerateAsync(history, maxTokens: 200, turnCts.Token).WaitAsync(turnCts.Token);
             full = full.Trim();
             if (full.Length == 0)
@@ -271,7 +282,7 @@ public sealed class LiveSession : IAsyncDisposable
                 return null;
             }
 
-            var segments = UtteranceSpeaker.BuildSegments(full, GetStyleMap(snap), snap.AllowedEmotions ?? snap.EmotionStyleIds.Keys.ToArray());
+            var segments = UtteranceSpeaker.BuildSegments(full, styleMap, allowedEmotions);
             if (segments.Count == 0) return null;
             string finalText = string.Concat(segments.Select(s => s.Segment.Text));
             if (!_filter.Check(finalText, ModerationPurpose.LiveSpeech).Allowed ||
@@ -285,9 +296,12 @@ public sealed class LiveSession : IAsyncDisposable
                 await Task.CompletedTask;
                 foreach (var part in segments) yield return part.Segment;
             }
+            var pipeline = speculative is null
+                ? _ttsPipeline
+                : new TtsPipeline(speculative.CreatePlaybackSynthesizer(), _sink);
             try
             {
-                await _ttsPipeline.RunAsync(Approved(), p =>
+                await pipeline.RunAsync(Approved(), p =>
                 {
                     string emotion = p.Index < segments.Count ? segments[p.Index].Emotion : AvatarSync.Neutral;
                     switch (p.Phase)
@@ -357,16 +371,32 @@ public sealed class LiveSession : IAsyncDisposable
         return spoken.Length == 0 ? null : spoken.ToString();
     }
 
-    private static async Task<string> CollectAsync(IAsyncEnumerable<string> tokens, CancellationToken ct)
+    private static async Task<string> CollectAsync(IAsyncEnumerable<string> tokens, SpeculativeTts? speculative, CancellationToken ct)
     {
         var sb = new StringBuilder();
-        await foreach (string token in CancellableTokens(tokens, ct))
+        int maxBytes = ModerationFilter.MaxLengthFor(ModerationPurpose.LiveSpeech) * 4;
+        if (speculative is null)
         {
-            sb.Append(token);
-            if (sb.Length > ModerationFilter.MaxLengthFor(ModerationPurpose.LiveSpeech) * 4)
+            await foreach (string token in CancellableTokens(tokens, ct))
             {
-                break; // 異常に長い応答は審査で落ちるので、それ以上読まない (メモリ保護)
+                sb.Append(token);
+                if (sb.Length > maxBytes) break; // 異常に長い応答は審査で落ちるので、それ以上読まない (メモリ保護)
             }
+            return sb.ToString();
+        }
+
+        async IAsyncEnumerable<string> Tap()
+        {
+            await foreach (string token in CancellableTokens(tokens, ct))
+            {
+                sb.Append(token);
+                yield return token;
+                if (sb.Length > maxBytes) yield break;
+            }
+        }
+        await foreach (string sentence in SentenceSplitter.SplitAsync(Tap(), ct))
+        {
+            speculative.OfferSentence(sentence);
         }
         return sb.ToString();
     }

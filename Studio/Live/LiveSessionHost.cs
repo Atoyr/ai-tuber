@@ -252,7 +252,8 @@ public sealed class LiveSessionHost : IAsyncDisposable
 
                 var session = new LiveSession(
                     options, commentSource, persona, filter, memory, synthesizer, audioSink,
-                    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech);
+                    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech,
+                    speculativeTts: config.SpeculativeTts);
                 _observation = StudioObservation.Create("live", runtime, effective, session.SpeechMode,
                     source.ToLowerInvariant(), Emit, "live_system.md");
                 session.EventRaised += Emit;

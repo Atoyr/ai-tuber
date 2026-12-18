@@ -264,6 +264,71 @@ public class LiveSessionTests : IDisposable
     }
 
     [Fact]
+    public async Task SpeculativeTts_SynthesizesDuringStream_AndBlocksPlaybackWhenSecondSentenceViolatesModeration()
+    {
+        var secondTokenGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstSynthed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var synth = new CallbackSynthesizer(seg =>
+        {
+            if (seg.Text == "安全な一文目。") firstSynthed.TrySetResult();
+        });
+        var sink = new FakeAudioSink();
+        var manual = new ManualCommentSource();
+        var chat = new FakeChatClient
+        {
+            StreamOverride = (_, ct) => StreamWithGate(secondTokenGate.Task, ct)
+        };
+        var memory = new SharedMemory(_memoryPath);
+        var options = new LiveSessionOptions { CommentBatchSec = 0.02, FreetalkAfterSec = 999 };
+        await using var session = new LiveSession(options, manual, MakePersona(chat),
+            new ModerationFilter(["禁止ワード"]), memory, synth, sink,
+            useStreaming: true, lowLatencySpeech: false, speculativeTts: true);
+
+        var events = new ConcurrentQueue<LiveEvent>();
+        var skipped = new TaskCompletionSource<ReplySkipped>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.EventRaised += e =>
+        {
+            events.Enqueue(e);
+            if (e is ReplySkipped s) skipped.TrySetResult(s);
+        };
+
+        manual.Enqueue(new Comment("viewer", "テスト"));
+        using var cts = new CancellationTokenSource();
+        Task run = session.RunAsync(cts.Token);
+
+        // 1文目の合成が、2文目の到着を待たずにストリーミング中に完了する
+        await firstSynthed.Task.WaitAsync(Timeout);
+        Assert.Empty(sink.Played); // 全文審査前なので再生はまだゼロ
+
+        // 2文目で禁止ワードが到着 → 全体拒否され、1文目も含め一切再生・字幕化されない
+        secondTokenGate.TrySetResult();
+        await skipped.Task.WaitAsync(Timeout);
+        cts.Cancel();
+        await run.WaitAsync(Timeout);
+
+        Assert.Empty(sink.Played);
+        Assert.Empty(events.OfType<SubtitleStarted>());
+        Assert.Empty(events.OfType<ReplySpoken>());
+
+        static async IAsyncEnumerable<string> StreamWithGate(Task gate, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            yield return "安全な一文目。";
+            yield return "二文目の";
+            await gate.WaitAsync(ct);
+            yield return "禁止ワード。";
+        }
+    }
+
+    private sealed class CallbackSynthesizer(Action<SpeechSegment> onSynth) : ISynthesizer
+    {
+        public Task<byte[]> SynthesizeAsync(SpeechSegment segment, CancellationToken ct = default)
+        {
+            onSynth(segment);
+            return Task.FromResult(new byte[] { 1, 2, 3 });
+        }
+    }
+
+    [Fact]
     public void ManualCommentSource_Drainは最大件数まで取り出す()
     {
         var source = new ManualCommentSource();

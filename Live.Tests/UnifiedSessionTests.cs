@@ -520,6 +520,39 @@ public sealed class UnifiedSessionTests : IDisposable
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected quick wake, took {sw.Elapsed}");
     }
 
+    [Fact]
+    public async Task AsyncScreenSourceReturningNull_SkipsStaticFramesWithoutCallingVisionOrFaulting()
+    {
+        var chat = new FakeChat();
+        var source = new ManualCommentSource();
+        var screen = new StaticNullAsyncScreen();
+        var sink = new FakeSink();
+        var events = new ConcurrentQueue<LiveEvent>();
+        await using var session = CreateSession(chat, source, screen, sink, events);
+
+        using var cts = new CancellationTokenSource();
+        var run = session.RunAsync(cts.Token);
+        await WaitFor(() => screen.Calls >= 3);
+        cts.Cancel();
+        await run.WaitAsync(Timeout);
+
+        Assert.Equal(0, chat.ImageCalls);
+        Assert.True(session.ScreenAvailable);
+    }
+
+    private sealed class StaticNullAsyncScreen : IAsyncScreenSource
+    {
+        private int _calls;
+        public int Calls => Volatile.Read(ref _calls);
+        public string Name => "static-game";
+        public byte[] CaptureJpeg() => throw new InvalidOperationException("Sync path should not be used");
+        public Task<byte[]?> CaptureChangedJpegAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref _calls);
+            return Task.FromResult<byte[]?>(null);
+        }
+    }
+
     private UnifiedSession CreateSession(FakeChat chat, ICommentSource source, IScreenSource? screen, FakeSink sink,
                                          ConcurrentQueue<LiveEvent> events, LlmProviderContract? contract = null,
                                          string[]? banned = null, FakeSynth? synth = null, FakeAvatar? avatar = null, SharedMemory? memory = null)

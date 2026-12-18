@@ -17,6 +17,15 @@ public interface IScreenSource
     byte[] CaptureJpeg();
 }
 
+/// <summary>
+/// 非同期取得・変化検知ゲート対応の画面ソース。
+/// 画面に変化が無いときは null を返し、静止画での無駄な JPEG 圧縮・Vision API 呼び出しを省く。
+/// </summary>
+public interface IAsyncScreenSource : IScreenSource
+{
+    Task<byte[]?> CaptureChangedJpegAsync(CancellationToken ct);
+}
+
 /// <summary>統合セッションの実行中に変更できる設定。</summary>
 public sealed record UnifiedSessionOptions
 {
@@ -39,6 +48,11 @@ public sealed record UnifiedSessionOptions
 
     /// <summary>画面実況を候補に入れるか。</summary>
     public bool ScreenEnabled { get; init; } = true;
+
+    /// <summary>
+    /// 投機的先行合成を使うか (ストリーミング受信中に確定した文の合成だけ先行実行し、全文審査合格後に即再生)。
+    /// </summary>
+    public bool SpeculativeTts { get; init; }
 
     /// <summary>話題選択の重みと期限。</summary>
     public TopicSelectionOptions Topics { get; init; } = new();
@@ -98,6 +112,7 @@ public sealed class UnifiedSession : IAsyncDisposable
     private readonly Func<GameSnapshot>? _game;
     private readonly string _memorySessionId = Guid.NewGuid().ToString("N");
     private readonly AvatarSync _avatar;
+    private readonly ISynthesizer _synthesizer;
     private readonly UtteranceSpeaker _speaker;
     private readonly UnifiedSessionLimits _limits;
     private readonly LlmProviderContract _contract;
@@ -117,7 +132,7 @@ public sealed class UnifiedSession : IAsyncDisposable
     private string? _screenStatus;
     private DateTimeOffset? _lastScreenAt;
     private long _reportedDrops;
-    private Task<byte[]>? _captureOperation;
+    private Task<byte[]?>? _captureOperation;
     private int _disposed;
     /// <summary>A native capture cannot be forcibly cancelled. Its owner must defer disposal until it settles.</summary>
     public Task CaptureCompletion { get { lock (_lock) { return _captureOperation ?? Task.CompletedTask; } } }
@@ -153,7 +168,8 @@ public sealed class UnifiedSession : IAsyncDisposable
         _replyMaxTokens = replyMaxTokens;
         _commentaryMaxTokens = commentaryMaxTokens;
         _limits = limits ?? new UnifiedSessionLimits();
-        _speaker = new UtteranceSpeaker(synthesizer, sink, avatar, Raise);
+        _synthesizer = synthesizer ?? throw new ArgumentNullException(nameof(synthesizer));
+        _speaker = new UtteranceSpeaker(_synthesizer, sink, avatar, Raise);
     }
 
     /// <summary>現在の状態。</summary>
@@ -387,8 +403,17 @@ public sealed class UnifiedSession : IAsyncDisposable
             message => Raise(new SessionNotice(DateTimeOffset.Now, "warn", message)));
         bool usesRecalledMemory = request[^1].Content != userMessage;
 
+        var styles = new EmotionStyleMap(snap.SpeakerId, snap.StyleSpeakerId is int owner && owner != snap.SpeakerId ? null : snap.EmotionStyleIds);
+        var allowedEmotions = snap.AllowedEmotions ?? snap.EmotionStyleIds.Keys.ToArray();
+        using SpeculativeTts? speculative = snap.SpeculativeTts && _contract.SupportsStreaming
+            ? new SpeculativeTts(_synthesizer, styles, allowedEmotions, ct,
+                segmentText => _filter.Check(segmentText, ModerationPurpose.LiveSpeech).Allowed)
+            : null;
+
         (string? text, TurnCompleted? failure) = await GenerateAsync(turnId, decision.Kind, ModerationPurpose.LiveSpeech,
-            token => _livePersona.GenerateAsync(request, _replyMaxTokens, token), ct);
+            token => speculative is null
+                ? _livePersona.GenerateAsync(request, _replyMaxTokens, token)
+                : CollectTalkStreamAsync(request, speculative, token), ct);
         if (text is null)
         {
             return failure!;
@@ -405,7 +430,8 @@ public sealed class UnifiedSession : IAsyncDisposable
                 return new TurnCompleted(DateTimeOffset.Now, turnId, decision.Kind, "rejected", null, reason);
             }
         }
-        TurnCompleted done = (await SpeakAsync(turnId, decision.Kind, text, snap, ct)) with { UsesRecalledMemory = usesRecalledMemory };
+        TurnCompleted done = (await SpeakAsync(turnId, decision.Kind, text, snap, ct,
+            speculative?.CreatePlaybackSynthesizer())) with { UsesRecalledMemory = usesRecalledMemory };
         if (!string.IsNullOrEmpty(done.SpokenText) && !usesRecalledMemory)
             LiveMessages.CommitTurn(history, userMessage, done.SpokenText, _historyTurns);
         if (!string.IsNullOrEmpty(done.SpokenText)) Raise(new ReplySpoken(DateTimeOffset.Now, done.SpokenText));
@@ -480,8 +506,39 @@ public sealed class UnifiedSession : IAsyncDisposable
         return (raw, null);
     }
 
+    private async Task<string> CollectTalkStreamAsync(IReadOnlyList<ChatMessage> request, SpeculativeTts speculative,
+                                                      CancellationToken ct)
+    {
+        var sb = new System.Text.StringBuilder();
+        int maxBytes = ModerationFilter.MaxLengthFor(ModerationPurpose.LiveSpeech) * 4;
+        bool yielded = false;
+        async IAsyncEnumerable<string> Tap()
+        {
+            await foreach (string token in _livePersona.GenerateStreamAsync(request, _replyMaxTokens, ct))
+            {
+                yielded = true;
+                sb.Append(token);
+                yield return token;
+                if (sb.Length > maxBytes) yield break;
+            }
+        }
+        try
+        {
+            await foreach (string sentence in SentenceSplitter.SplitAsync(Tap(), ct))
+            {
+                speculative.OfferSentence(sentence);
+            }
+            return sb.ToString();
+        }
+        catch (NotSupportedException) when (!yielded)
+        {
+            return await _livePersona.GenerateAsync(request, _replyMaxTokens, ct);
+        }
+    }
+
     private async Task<TurnCompleted> SpeakAsync(string turnId, TopicKind kind, string approved,
-                                                 UnifiedSessionOptions snap, CancellationToken ct)
+                                                 UnifiedSessionOptions snap, CancellationToken ct,
+                                                 ISynthesizer? synthesizerOverride = null)
     {
         using var speechCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         speechCts.CancelAfter(_limits.SpeechTimeout);
@@ -503,7 +560,7 @@ public sealed class UnifiedSession : IAsyncDisposable
                 return new TurnCompleted(DateTimeOffset.Now, turnId, kind, "rejected", null, verdict.Reason);
             }
         }
-        UtteranceResult result = await _speaker.SpeakAsync($"{turnId}-u", segments, anomalies, speechCts.Token);
+        UtteranceResult result = await _speaker.SpeakAsync($"{turnId}-u", segments, anomalies, speechCts.Token, synthesizerOverride);
         if (result.Completed)
         {
             return new TurnCompleted(DateTimeOffset.Now, turnId, kind,
@@ -558,11 +615,24 @@ public sealed class UnifiedSession : IAsyncDisposable
             {
                 try
                 {
-                    var operation = Task.Run(() => _screen!.CaptureJpeg(), ct);
+                    Task<byte[]?> operation = _screen is IAsyncScreenSource asyncScreen
+                        ? asyncScreen.CaptureChangedJpegAsync(ct)
+                        : Task.Run<byte[]?>(() => _screen!.CaptureJpeg(), ct);
                     lock (_lock) { _captureOperation = operation; }
-                    byte[] jpeg = await operation.WaitAsync(_limits.CaptureTimeout, ct);
+                    byte[]? jpeg = await operation.WaitAsync(_limits.CaptureTimeout, ct);
                     ct.ThrowIfCancellationRequested();
-                    if (jpeg is null || jpeg.Length == 0)
+                    if (jpeg is null)
+                    {
+                        // 変化検知ゲートで静止画と判定された場合はエラー扱いせずスキップ (Vision 課金を抑止)
+                        if (failing)
+                        {
+                            failing = false;
+                            SetScreenStatus($"画面 {_screen!.Name} の取得が復旧しました");
+                            Raise(new SessionNotice(DateTimeOffset.Now, "info", _screenStatus!));
+                        }
+                        continue;
+                    }
+                    if (jpeg.Length == 0)
                     {
                         throw new InvalidOperationException("空の画像でした");
                     }

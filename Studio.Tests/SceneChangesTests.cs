@@ -158,4 +158,26 @@ public class SceneChangesTests
         Assert.NotNull(next);
         Assert.Equal("変化", next!.Reason);
     }
+
+    [Fact]
+    public void DeferredJpegEncodingOnlyEncodesSelectedThreeFrames()
+    {
+        int encodeCalls = 0;
+        var scenes = new SceneChanges();
+        var staticPixels = Enumerable.Repeat(Color.Blue, 48 * 27).ToArray();
+        for (int i = 0; i < 20; i++)
+        {
+            int tick = i;
+            scenes.Add(new SceneSample(TimeSpan.FromMilliseconds(tick * 500), () =>
+            {
+                Interlocked.Increment(ref encodeCalls);
+                return [(byte)tick];
+            }, new Size(448, 240), staticPixels));
+            var turn = scenes.Select(30);
+            if (i == 2) Assert.NotNull(turn);
+            else Assert.Null(turn);
+        }
+        // Only the 3 frames picked on tick 2 are encoded; the remaining 17 frames never encode JPEG.
+        Assert.Equal(3, encodeCalls);
+    }
 }

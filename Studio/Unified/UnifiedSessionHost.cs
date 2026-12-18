@@ -221,6 +221,7 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
                 AllowedEmotions = config.AllowedEmotions,
                 EmotionStyleIds = config.EmotionStyleIds,
                 Paused = effective.Paused,
+                SpeculativeTts = !local && config.UseStreaming && config.SpeculativeTts && contract.SupportsStreaming,
                 Topics = new TopicSelectionOptions
                 {
                     MaxCommentsPerTurn = local ? 1 : 5,
@@ -463,10 +464,25 @@ public sealed class UnifiedSessionHost : IAsyncDisposable
         lock (_lock) { if (_stopTask is null) _observation?.Dispose(); }
     }
 
-    /// <summary><see cref="IWindowCapture"/> を Live の <see cref="IScreenSource"/> として使う。</summary>
-    private sealed class WindowScreenSource(IWindowCapture capture) : IScreenSource
+    /// <summary>
+    /// <see cref="IWindowCapture"/> を Live の <see cref="IAsyncScreenSource"/> として使う。
+    /// WGC 時は常駐セッション＋遅延 JPEG＋変化検知ゲートで静止画の無駄なエンコードと Vision 課金を抑止する。
+    /// </summary>
+    private sealed class WindowScreenSource(IWindowCapture capture) : IAsyncScreenSource
     {
+        private readonly ScreenChangeGate _gate = new();
         public string Name => capture.TargetTitle;
         public byte[] CaptureJpeg() => capture.CaptureJpeg();
+
+        public async Task<byte[]?> CaptureChangedJpegAsync(CancellationToken ct)
+        {
+            if (capture is WgcWindowCapture wgc)
+            {
+                var raw = await wgc.SampleRawFrameAsync(ct).ConfigureAwait(false);
+                return _gate.ShouldEmit(raw) ? raw.EncodeJpeg() : null;
+            }
+            byte[] jpeg = await Task.Run(capture.CaptureJpeg, ct).ConfigureAwait(false);
+            return _gate.ShouldEmitJpeg(jpeg) ? jpeg : null;
+        }
     }
 }

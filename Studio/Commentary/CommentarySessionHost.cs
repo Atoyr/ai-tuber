@@ -332,8 +332,16 @@ public sealed class CommentarySessionHost : IAsyncDisposable
                 }
                 try
                 {
-                    byte[] jpeg = capture is WgcWindowCapture wgc ? await wgc.SampleAsync(ct) : capture.CaptureJpeg();
-                    scenes.Add(SceneSample.Decode(clock.Elapsed, jpeg));
+                    if (capture is WgcWindowCapture wgc)
+                    {
+                        var raw = await wgc.SampleRawFrameAsync(ct);
+                        scenes.Add(SceneSample.FromRaw(clock.Elapsed, raw));
+                    }
+                    else
+                    {
+                        byte[] jpeg = capture.CaptureJpeg();
+                        scenes.Add(SceneSample.Decode(clock.Elapsed, jpeg));
+                    }
                     failed = false;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)

@@ -73,7 +73,19 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
     /// <summary>連続サンプリング用。セッションを再利用し、要求後の次の1枚だけをコピーする。</summary>
     public Task<byte[]> SampleAsync(CancellationToken ct) => CaptureAsync(true, ct);
 
+    /// <summary>
+    /// 連続サンプリング用 (遅延 JPEG 向け)。セッションを再利用し、JPEG エンコードを行わずに
+    /// 縮小済み BGRA 生フレームだけを返す。変化検知で弾かれるフレームのエンコード負荷をゼロにする。
+    /// </summary>
+    public Task<RawFrame> SampleRawFrameAsync(CancellationToken ct) => CaptureRawFrameAsync(true, ct);
+
     private async Task<byte[]> CaptureAsync(bool continuous, CancellationToken ct)
+    {
+        var raw = await CaptureRawFrameAsync(continuous, ct).ConfigureAwait(false);
+        return raw.EncodeJpeg();
+    }
+
+    private async Task<RawFrame> CaptureRawFrameAsync(bool continuous, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var next = new TaskCompletionSource<Direct3D11CaptureFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -98,12 +110,13 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
             Volatile.Write(ref _waiting, next);
             if (start) _session!.StartCapture();
             using var frame = await next.Task.ConfigureAwait(false);
+            // BitmapAlphaMode.Ignore を直接指定し、SoftwareBitmap.Convert のフルサイズ二重コピーを省く
             using var bitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(
-                frame.Surface, BitmapAlphaMode.Premultiplied);
-            var jpeg = await EncodeJpegAsync(bitmap, _maxWidth).ConfigureAwait(false);
+                frame.Surface, BitmapAlphaMode.Ignore);
+            var raw = ExtractRawFrame(bitmap, _maxWidth);
             _target.Validate();
             ct.ThrowIfCancellationRequested();
-            return jpeg;
+            return raw;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -122,6 +135,19 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
             Interlocked.CompareExchange(ref _waiting, null, next);
             if (!continuous) CloseSession();
         }
+    }
+
+    private static RawFrame ExtractRawFrame(SoftwareBitmap bitmap, int maxWidth)
+    {
+        int width = bitmap.PixelWidth;
+        int height = bitmap.PixelHeight;
+        uint byteCount = (uint)(width * height * 4);
+        var buffer = new Windows.Storage.Streams.Buffer(byteCount);
+        bitmap.CopyToBuffer(buffer);
+        var pixels = new byte[byteCount];
+        using var reader = DataReader.FromBuffer(buffer);
+        reader.ReadBytes(pixels);
+        return RawFrame.FromFullBgra(width, height, pixels, maxWidth);
     }
 
     private void ReceiveFrame(Direct3D11CaptureFramePool pool, object args)
@@ -143,34 +169,6 @@ public sealed class WgcWindowCapture : IWindowCapture, IDisposable
         _session = null;
         _pool?.Dispose();
         _pool = null;
-    }
-
-    /// <summary>
-    /// 幅 maxWidth に縮小して JPEG 品質80でエンコードする
-    /// (PrintWindow 版・Python版と同じ「幅800px / quality=80」の動作仕様)。
-    /// </summary>
-    private static async Task<byte[]> EncodeJpegAsync(SoftwareBitmap bitmap, int maxWidth)
-    {
-        (int targetWidth, int targetHeight) = ImageScaling.FitWidth(bitmap.PixelWidth, bitmap.PixelHeight, maxWidth);
-
-        using var stream = new InMemoryRandomAccessStream();
-        var encoder = await BitmapEncoder.CreateAsync(
-            BitmapEncoder.JpegEncoderId, stream,
-            new[] { new KeyValuePair<string, BitmapTypedValue>("ImageQuality", new BitmapTypedValue(0.8d, Windows.Foundation.PropertyType.Single)) });
-
-        // JPEG はアルファを持たないため、乗算済みアルファのまま渡すと encoder に拒否される
-        using var opaque = SoftwareBitmap.Convert(bitmap, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore);
-        encoder.SetSoftwareBitmap(opaque);
-        encoder.BitmapTransform.ScaledWidth = (uint)targetWidth;
-        encoder.BitmapTransform.ScaledHeight = (uint)targetHeight;
-        encoder.BitmapTransform.InterpolationMode = BitmapInterpolationMode.Fant;
-        await encoder.FlushAsync();
-
-        var bytes = new byte[stream.Size];
-        using var reader = new DataReader(stream.GetInputStreamAt(0));
-        await reader.LoadAsync((uint)stream.Size);
-        reader.ReadBytes(bytes);
-        return bytes;
     }
 
     /// <summary>HWND から GraphicsCaptureItem を作る (WinRT の interop 経由。C# からは直接作れない)。</summary>
