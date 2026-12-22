@@ -237,7 +237,9 @@ public sealed partial class SqliteMemoryStore
         }
         mutate(data);
         // Preserve unchanged rows (and original expiry/IDs). Scrub removed rows instead of retaining their payload.
-        var desired = LegacyRecords(data).ToList();
+        // Assign sequences above current max so legacy history is never buried below the top-10,000 window.
+        long seqOffset = NextSequence(c, tx) - 1;
+        var desired = LegacyRecords(data).Select(r => r with { Sequence = seqOffset + r.Sequence }).ToList();
         foreach (var row in rows)
         {
             string? projectedDate = row.Kind == "tweet" ? null : row.LegacyDate ?? row.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);

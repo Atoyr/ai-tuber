@@ -33,7 +33,8 @@ public static class StudioObservation
             settings["commentaryMaxTokens"] = runtime.Config.CommentaryMaxTokens.ToString(CultureInfo.InvariantCulture);
         }
         string model = string.IsNullOrWhiteSpace(effective.LlmModel) ? runtime.Config.LlmModel : effective.LlmModel;
-        var header = SessionObservation.CreateHeader(mode, "studio", runtime.Package, runtime.Config, model,
+        var header = SessionObservation.CreateHeader(mode, "studio", runtime.Package,
+                                                     runtime.Config with { LlmProvider = effective.LlmProvider }, model,
                                                      speechMode, source, settings, modeFiles);
         string? path = SessionObservation.RecordingEnabledFromEnvironment()
             ? SessionObservation.DefaultRecordPath(runtime.Config.DataDir, header)

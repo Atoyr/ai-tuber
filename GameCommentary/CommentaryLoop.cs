@@ -88,7 +88,13 @@ public class CommentaryLoop
     /// フィルタ違反・キャプチャ/生成エラー時はログを出して null を返し、履歴は汚さない
     /// (ループを殺さず、次のキャプチャで再試行できるようにする)。
     /// </summary>
-    public async Task<string?> RunOnceAsync(CancellationToken ct = default)
+    public Task<string?> RunOnceAsync(CancellationToken ct = default) => RunTurnAsync(null, ct);
+
+    /// <summary>取得済みの時系列画像を使い、通常と同じ審査・発話・履歴管理を行う。</summary>
+    public Task<string?> RunSequenceAsync(IReadOnlyList<TimedImage> frames, CancellationToken ct)
+        => RunTurnAsync(frames ?? throw new ArgumentNullException(nameof(frames)), ct);
+
+    private async Task<string?> RunTurnAsync(IReadOnlyList<TimedImage>? frames, CancellationToken ct)
     {
         // A bad session configuration is fatal, unlike a transient synthesis failure.
         ArgumentOutOfRangeException.ThrowIfNegative(_historyLimit);
@@ -100,11 +106,14 @@ public class CommentaryLoop
         try
         {
             ct.ThrowIfCancellationRequested();
-            byte[] imageBytes = _capture.CaptureJpeg();
-            string base64 = Convert.ToBase64String(imageBytes);
-            var image = new ImageContent(ImageMediaType, base64);
-            string userText = CommentaryMessages.BuildUserText(_history, _historyLimit);
-            comment = await _persona.GenerateWithImageAsync(image, userText, _maxTokens, generationCts.Token).WaitAsync(generationCts.Token);
+            string userText = frames is null
+                ? CommentaryMessages.BuildUserText(_history, _historyLimit)
+                : CommentaryMessages.CommentaryRequest;
+            var generation = frames is null
+                ? _persona.GenerateWithImageAsync(new ImageContent(ImageMediaType, Convert.ToBase64String(_capture.CaptureJpeg())),
+                    userText, _maxTokens, generationCts.Token)
+                : _persona.GenerateWithImagesAsync(frames, userText, _maxTokens, generationCts.Token);
+            comment = await generation.WaitAsync(generationCts.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -128,6 +137,16 @@ public class CommentaryLoop
         }
 
         ModerationResult verdict = _filter.Check(comment, ModerationPurpose.Commentary);
+        if (frames is not null && verdict.Allowed)
+        {
+            comment = CommentaryMessages.TrimRepeatedCommentary(comment, _history);
+            if (comment.Length == 0)
+            {
+                _log("[skip] 直近の実況と重なるため発話を省略しました");
+                Observe(o => o.TurnCompleted(turnId, DateTimeOffset.Now, "empty", null, "実況の重複", null));
+                return null;
+            }
+        }
         string original = comment;
         if (verdict.Allowed)
         {

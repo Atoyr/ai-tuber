@@ -223,7 +223,8 @@ var options = new LiveSessionOptions
 };
 await using var session = new LiveSession(
     options, commentSource, persona, filter, memory, voicevox, audioPlayer,
-    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech);
+    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech,
+    speculativeTts: config.SpeculativeTts);
 
 // 評価用の観測 (TODO.md 第5段階)。記録ファイルは --record / SESSION_RECORD=1 のときだけ保存する。
 // 視聴者の名前・本文は記録しない。終了時に観測値の要約を表示し、Evaluate で評価記録の下書きを作れる

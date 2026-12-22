@@ -5,7 +5,7 @@ namespace Medoz.Live;
 /// Studio では「選択したプラットフォームソース + <see cref="ManualCommentSource"/>」の合成で起動し、
 /// 配信中にテストコメントを差し込めるようにする。Start / Drain / Dispose を各ソースへ委譲する。
 /// </summary>
-public sealed class CompositeCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics
+public sealed class CompositeCommentSource : ICommentSource, IDropCounter, ICommentSourceDiagnostics, ICommentArrivalNotifier
 {
     private readonly IReadOnlyList<ICommentSource> _sources;
 
@@ -20,14 +20,27 @@ public sealed class CompositeCommentSource : ICommentSource, IDropCounter, IComm
         {
             diagnostics.Notice += Forward;
         }
+        foreach (var notifier in _sources.OfType<ICommentArrivalNotifier>())
+        {
+            notifier.CommentArrived += ForwardArrival;
+        }
     }
 
     /// <summary>束ねた各ソースの接続通知を中継する。</summary>
     public event Action<CommentSourceNotice>? Notice;
 
+    /// <inheritdoc />
+    public event Action? CommentArrived;
+
     private void Forward(CommentSourceNotice notice)
     {
         try { Notice?.Invoke(notice); }
+        catch { /* 通知先の例外でソースを止めない */ }
+    }
+
+    private void ForwardArrival()
+    {
+        try { CommentArrived?.Invoke(); }
         catch { /* 通知先の例外でソースを止めない */ }
     }
 
@@ -71,6 +84,7 @@ public sealed class CompositeCommentSource : ICommentSource, IDropCounter, IComm
         foreach (var source in _sources)
         {
             if (source is ICommentSourceDiagnostics diagnostics) diagnostics.Notice -= Forward;
+            if (source is ICommentArrivalNotifier notifier) notifier.CommentArrived -= ForwardArrival;
             try { await source.StopAsync(); }
             catch { /* Continue closing independent sources. */ }
         }

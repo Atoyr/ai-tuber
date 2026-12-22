@@ -85,6 +85,9 @@ public class ModerationCheckTests
     [InlineData("1個＠100円 @name", false)]
     [InlineData("死・ね", false)]
     [InlineData("シネ！", false)]
+    [InlineData("お前、しねよ", false)]
+    [InlineData("お前 シネ", false)]
+    [InlineData("いい天気だしね！", true)]
     [InlineData("シネマを見に行こう", true)]
     [InlineData("https://example.invalid", false)]
     public void RejectsUnsafeVariantsWithoutBlockingOrdinarySpeech(string text, bool allowed)

@@ -137,8 +137,10 @@ public static class SseEventMapper
         => new("state", JsonSerializer.Serialize(new { live, voicevox, purupuru, commentary, unified }, JsonOptions));
 
     /// <summary>ゲーム実況の発話 (commentary イベント) を作る。</summary>
-    public static SseEvent Commentary(DateTimeOffset at, string text)
-        => new("commentary", JsonSerializer.Serialize(new { at, text }, JsonOptions));
+    public static SseEvent Commentary(DateTimeOffset at, string text, bool synced = false)
+        => synced
+            ? new("commentary", JsonSerializer.Serialize(new { at, text, synced = true }, JsonOptions))
+            : new("commentary", JsonSerializer.Serialize(new { at, text }, JsonOptions));
 
     /// <summary>システムメッセージの log イベントを作る。</summary>
     public static SseEvent Log(DateTimeOffset at, string level, string message)

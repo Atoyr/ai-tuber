@@ -5,6 +5,16 @@ namespace Medoz.GameCommentary.Tests;
 public class CommentaryMessagesTests
 {
     [Fact]
+    public void TemporalCommentarySkipsNearCopiesAndDropsARepeatedEnding()
+    {
+        string[] previous = ["今、島の向こうに木々が少しずつ顔を出してるね！ちょっと探してみようかな？"];
+        Assert.Empty(CommentaryMessages.TrimRepeatedCommentary("島の向こうに木々が少しずつ顔を出してるね！ちょっと探してみようかな？", previous));
+        Assert.Equal("[joy]海の底に何かあるよ！", CommentaryMessages.TrimRepeatedCommentary(
+            "[joy]海の底に何かあるよ！ ちょっと探してみようかな？", previous));
+        Assert.Equal("夜になったね。", CommentaryMessages.TrimRepeatedCommentary("夜になったね。", previous));
+    }
+
+    [Fact]
     public void BuildUserText_NoHistory_ReturnsRequestOnly()
     {
         string text = CommentaryMessages.BuildUserText(Array.Empty<string>(), 4);

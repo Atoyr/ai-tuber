@@ -51,7 +51,10 @@ public class ClaudeClientTests
         var root = doc.RootElement;
 
         Assert.Equal("claude-sonnet-4-6", root.GetProperty("model").GetString());
-        Assert.Equal("system prompt", root.GetProperty("system").GetString());
+        var systemBlock = root.GetProperty("system").EnumerateArray().Single();
+        Assert.Equal("text", systemBlock.GetProperty("type").GetString());
+        Assert.Equal("system prompt", systemBlock.GetProperty("text").GetString());
+        Assert.Equal("ephemeral", systemBlock.GetProperty("cache_control").GetProperty("type").GetString());
         Assert.Equal(123, root.GetProperty("max_tokens").GetInt32());
         Assert.False(root.TryGetProperty("stream", out _));
 
@@ -132,6 +135,18 @@ public class ClaudeClientTests
 
         Assert.Equal("text", blocks[1].GetProperty("type").GetString());
         Assert.Equal("何が写ってる?", blocks[1].GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task GenerateAsync_WhenPromptCacheDisabled_SendsPlainSystemString()
+    {
+        var handler = new StubHttpMessageHandler(_ => JsonResponse(MessagesResponse("ok")));
+        var client = new ClaudeClient(ApiKey, "claude-sonnet-4-6", new HttpClient(handler), enablePromptCache: false);
+
+        await client.GenerateAsync("plain system", new List<ChatMessage> { new("user", "hi") });
+
+        using var doc = JsonDocument.Parse(handler.LastRequestBody!);
+        Assert.Equal("plain system", doc.RootElement.GetProperty("system").GetString());
     }
 
     [Fact]

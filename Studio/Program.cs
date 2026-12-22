@@ -52,13 +52,26 @@ var guard = new StudioRequestGuard(port);
 // 配信と実況の発話資源を1つの調停役で排他する (別プロセスとも data/locks/speech.lock で排他)
 var coordinator = SessionCoordinator.WithSpeechLock(dataRoot);
 
-var audioDependencies = new SessionDependencies(broker.PublishLevel);
+bool localVision = args.Contains("--local-vision");
+var audioDependencies = new SessionDependencies(broker.PublishLevel, speechEvent =>
+{
+    if (SseEventMapper.Map(speechEvent, synced: true) is { } sse) broker.Publish(sse);
+})
+{
+    CreateLocalVisionClient = localVision
+        ? () => Environment.GetEnvironmentVariable("LLAMA_API_KEY") is { Length: > 0 } key
+            ? new LocalVisionClient(key)
+            : throw new LiveSessionHostException(400, "ローカル画像AIの起動スクリプトから Studio を起動してください。")
+        : null
+};
 
 // LiveEvent → SSE。SessionStateChanged は state イベントとして別経路で合成して流す
 StudioStateNotifier? notifier = null;
+LiveSessionHost? liveHostRef = null;
 var liveHost = new LiveSessionHost(settingsStore, liveEvent =>
 {
-    var sseEvent = SseEventMapper.Map(liveEvent);
+    bool synced = liveHostRef?.IsSyncedSpeech == true;
+    var sseEvent = SseEventMapper.Map(liveEvent, synced);
     if (sseEvent is not null)
     {
         broker.Publish(sseEvent);
@@ -68,13 +81,14 @@ var liveHost = new LiveSessionHost(settingsStore, liveEvent =>
         notifier?.PublishIfChanged();
     }
 }, coordinator, audioDependencies);
-// ゲーム実況イベント → SSE (発話は commentary、診断は log、状態変化は state)
+liveHostRef = liveHost;
+// ゲーム実況イベント → SSE (字幕・表情は subtitle/subtitle-end、発話ログは synced commentary)
 var commentaryHost = new CommentarySessionHost(settingsStore, commentaryEvent =>
 {
     switch (commentaryEvent)
     {
         case CommentarySpoken spoken:
-            broker.Publish(SseEventMapper.Commentary(spoken.At, spoken.Text));
+            broker.Publish(SseEventMapper.Commentary(spoken.At, spoken.Text, synced: true));
             break;
         case CommentaryLogMessage log:
             broker.Publish(SseEventMapper.Log(log.At, log.Level, log.Message));
@@ -308,6 +322,7 @@ async Task<object> BuildStatusAsync()
         commentary = new
         {
             state = commentary.State,
+            localVision,
             window = commentary.Window,
             startedAt = commentary.StartedAt,
             llmUsage = UsageJson(commentaryHost.LlmUsage),
@@ -478,6 +493,8 @@ app.MapPost("/api/commentary/start", (CommentaryStartRequest request) =>
     // 配信セッションとの排他は SessionCoordinator が原子的に判定する (発話が重なるため)
     try
     {
+        if (request?.LocalVision == true && !localVision)
+            throw new LiveSessionHostException(409, "ローカル画像AIが有効ではありません。画面を更新してください。");
         var status = commentaryHost.Start(request?.Window, request?.Game);
         notifier?.PublishIfChanged();
         broker.Publish(SseEventMapper.Log(DateTimeOffset.Now, "info", $"ゲーム実況を開始しました (対象: {status.Window})"));
@@ -813,7 +830,7 @@ public sealed record CommentRequest(string? Author, string? Text);
 
 /// <summary>POST /api/commentary/start の body。</summary>
 /// <summary>Game はペルソナの knowledge/&lt;name&gt;.md を実況コンテキストに使う任意指定。</summary>
-public sealed record CommentaryStartRequest(string? Window, string? Game);
+public sealed record CommentaryStartRequest(string? Window, string? Game, bool LocalVision = false);
 
 /// <summary>POST /api/unified/start の body。Window が空ならコメントのみ。Avatar=false で表情連携を無効化。</summary>
 public sealed record UnifiedStartRequest(string? Source, string? Target, string? Window, string? Game, bool? Avatar,

@@ -45,4 +45,11 @@ public class Persona
         string reply = await _client.GenerateWithImageAsync(SystemPrompt, image, text, maxTokens, ct);
         return reply.Trim();
     }
+
+    public async Task<string> GenerateWithImagesAsync(IReadOnlyList<TimedImage> frames, string text,
+                                                      int maxTokens, CancellationToken ct)
+    {
+        if (_client is not IImageSequenceClient vision) throw new NotSupportedException("時系列画像に未対応です。");
+        return (await vision.GenerateWithImagesAsync(SystemPrompt, frames, text, maxTokens, ct)).Trim();
+    }
 }

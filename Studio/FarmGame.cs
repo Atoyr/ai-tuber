@@ -29,12 +29,15 @@ public sealed record FarmState(long Revision = 0, int Harvested = 0, int Last = 
     private bool AcceptCount(string text)
     {
         foreach (Match m in Regex.Matches(text.Normalize(System.Text.NormalizationForm.FormKC),
-            @"(残り|あと|後)?\s*([0-9]+|[零一二三四五六七八九十]+)\s*個"))
+            @"(全(?:部で)?|残り|あと|後)?\s*([0-9]+|[零一二三四五六七八九十]+)\s*個",
+            RegexOptions.None, TimeSpan.FromMilliseconds(100)))
         {
             string value = m.Groups[2].Value;
             string[] kanji = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"];
             int number = int.TryParse(value, out int n) ? n : Array.IndexOf(kanji, value);
-            if (number != (m.Groups[1].Success ? 12 - Count : Count)) return false;
+            string prefix = m.Groups[1].Value;
+            int expected = prefix.StartsWith('全') ? 12 : m.Groups[1].Success ? 12 - Count : Count;
+            if (number != expected) return false;
         }
         return true;
     }
@@ -80,13 +83,15 @@ public sealed class FarmGame
 
     public GameSnapshot Snapshot() { lock (gate) return state.Snapshot(); }
 
-    public static ISynthesizer LocalSynthesizer(string address)
+    public static ISynthesizer LocalSynthesizer(string address) => new VoicevoxSynthesizer(LocalVoicevox(address));
+
+    internal static VoicevoxClient LocalVoicevox(string address)
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out var url) ||
             url.Scheme != "http" || url.Host is not ("127.0.0.1" or "localhost" or "[::1]") ||
             url.UserInfo.Length != 0 || url.AbsolutePath != "/" || url.Query.Length + url.Fragment.Length != 0)
-            throw new LiveSessionHostException(400, "牧場の実況にはローカルの VOICEVOX を指定してください。");
-        return new VoicevoxSynthesizer(new VoicevoxClient(url.AbsoluteUri, LocalHttp));
+            throw new LiveSessionHostException(400, "ローカルの VOICEVOX を指定してください。");
+        return new VoicevoxClient(url.AbsoluteUri, LocalHttp);
     }
 
     public void MapFarm(WebApplication app, EventBroker broker, SessionCoordinator coordinator,
