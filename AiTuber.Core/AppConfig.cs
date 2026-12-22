@@ -98,6 +98,13 @@ public record AppConfig
     public bool LowLatencySpeech { get; init; }
 
     /// <summary>
+    /// 投機的先行合成 (環境変数 SPECULATIVE_TTS、既定 1 = 有効)。
+    /// 安全優先モードでストリーミング受信中に確定した文の音声合成だけを裏で先行実行し、
+    /// 全文審査に合格した瞬間に待ち時間ゼロで再生を開始する (NG 時は再生せず破棄)。
+    /// </summary>
+    public bool SpeculativeTts { get; init; } = true;
+
+    /// <summary>
     /// LLM に画像を送ってよいか (環境変数 LLM_VISION、既定 1)。画像非対応のモデルを使うときは 0 にする。
     /// 0 の場合、統合セッションは画面実況を行わずコメントのみで続行する。
     /// </summary>
@@ -236,6 +243,7 @@ public record AppConfig
             GameWindowTitle = Env("WINDOW_TITLE_FRAGMENT", ""),
             CaptureMethod = Env("CAPTURE_METHOD", "wgc"),
             LowLatencySpeech = Env("LIVE_LOW_LATENCY_SPEECH", "0") == "1",
+            SpeculativeTts = Env("SPECULATIVE_TTS", "1") != "0",
             LlmVision = Env("LLM_VISION", "1") != "0",
             CaptureIntervalSec = EnvInt("CAPTURE_INTERVAL_SEC", 12),
             CommentaryMaxTokens = EnvInt("COMMENTARY_MAX_TOKENS", 500),

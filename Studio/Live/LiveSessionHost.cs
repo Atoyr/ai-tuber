@@ -62,6 +62,10 @@ public sealed class LiveSessionHost : IAsyncDisposable
     // 直近のセッションの観測 (停止後も最後の値を表示する。次の開始で置き換える)
     private volatile SessionObservation? _observation;
     private volatile LlmUsageMeter? _usage;
+    private volatile string? _speechMode;
+
+    /// <summary>再生開始同期の字幕 (subtitle / subtitle-end) を発行する安全発話モードで稼働中か。</summary>
+    public bool IsSyncedSpeech => _speechMode == "safe";
 
     /// <summary>直近 (実行中または最後) のセッションのトークン使用量 (プロバイダ報告値)。未開始なら null。</summary>
     public LlmUsageTotals? LlmUsage => _usage?.Snapshot();
@@ -248,7 +252,8 @@ public sealed class LiveSessionHost : IAsyncDisposable
 
                 var session = new LiveSession(
                     options, commentSource, persona, filter, memory, synthesizer, audioSink,
-                    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech);
+                    config.HistoryTurns, config.UseStreaming, config.LowLatencySpeech,
+                    speculativeTts: config.SpeculativeTts);
                 _observation = StudioObservation.Create("live", runtime, effective, session.SpeechMode,
                     source.ToLowerInvariant(), Emit, "live_system.md");
                 session.EventRaised += Emit;
@@ -256,6 +261,7 @@ public sealed class LiveSessionHost : IAsyncDisposable
                 _lease = lease;
 
                 var cts = new CancellationTokenSource();
+                _speechMode = session.SpeechMode;
                 _session = session;
                 _manualSource = manualSource;
                 _audioSink = audioSink;

@@ -1,13 +1,23 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using Medoz.GameCommentary;
 using Medoz.MultiLLMClient;
 
 namespace Medoz.Studio.Commentary;
 
-/// <summary>画面端のタイトルバーと常時表示のHUDを除いた低解像度の色の分布。</summary>
-internal sealed record SceneSample(TimeSpan At, byte[] Jpeg, Size Size, Color[] Pixels)
+/// <summary>画面端のタイトルバーと常時表示のHUDを除いた低解像度の色の分布。JPEG は送信対象に選ばれた時だけ遅延生成する。</summary>
+internal sealed record SceneSample(TimeSpan At, Func<byte[]> EncodeJpeg, Size Size, Color[] Pixels)
 {
-    private const int Width = 48, Height = 27;
+    private const int Width = RawFrame.ThumbnailWidth, Height = RawFrame.ThumbnailHeight;
+
+    public SceneSample(TimeSpan at, byte[] jpeg, Size size, Color[] pixels)
+        : this(at, () => jpeg, size, pixels) { }
+
+    /// <summary>生フレームから JPEG エンコード／デコードを一切行わずにサンプルを作成する。</summary>
+    public static SceneSample FromRaw(TimeSpan at, RawFrame raw)
+        => new(at, () => raw.EncodeJpeg(), new Size(raw.SourceWidth, raw.SourceHeight), raw.ExtractThumbnail());
 
     public static SceneSample Decode(TimeSpan at, byte[] jpeg)
     {
@@ -22,24 +32,30 @@ internal sealed record SceneSample(TimeSpan At, byte[] Jpeg, Size Size, Color[] 
                 GraphicsUnit.Pixel);
         }
         var pixels = new Color[Width * Height];
-        for (int i = 0; i < pixels.Length; i++) pixels[i] = thumbnail.GetPixel(i % Width, i / Width);
+        var rect = new Rectangle(0, 0, Width, Height);
+        var data = thumbnail.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = Math.Abs(data.Stride);
+            var raw = new byte[stride * Height];
+            Marshal.Copy(data.Scan0, raw, 0, raw.Length);
+            for (int y = 0; y < Height; y++)
+            {
+                int row = y * stride;
+                int dst = y * Width;
+                for (int x = 0; x < Width; x++)
+                {
+                    int off = row + x * 4;
+                    pixels[dst + x] = Color.FromArgb(raw[off + 3], raw[off + 2], raw[off + 1], raw[off]);
+                }
+            }
+        }
+        finally { thumbnail.UnlockBits(data); }
         return new(at, jpeg, source.Size, pixels);
     }
 
     public double Difference(SceneSample other, bool centerOnly = false)
-    {
-        int dx = centerOnly ? Width / 3 : 0, dy = centerOnly ? Height / 3 : 0;
-        int changed = 0;
-        for (int y = dy; y < Height - dy; y++)
-        for (int x = dx; x < Width - dx; x++)
-        {
-            int i = y * Width + x;
-            Color a = Pixels[i], b = other.Pixels[i];
-            // JPEGノイズやわずかな明滅は無視する。等輝度でも色が大きく変われば検出する。
-            if (Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) >= 90) changed++;
-        }
-        return (double)changed / ((Width - 2 * dx) * (Height - 2 * dy));
-    }
+        => RawFrame.Difference(Pixels, other.Pixels, centerOnly);
 }
 
 internal sealed record SceneSequence(string Reason, double Change, TimedImage[] Images);
@@ -80,7 +96,8 @@ internal sealed class SceneChanges
         if (_samples.Count < 3) return null;
         var now = _samples[^1].Frame;
         double elapsed = _last is null ? double.PositiveInfinity : (now.At - _last.At).TotalSeconds;
-        if (elapsed < 10) return null;
+        double minCooldown = Math.Min(10, Math.Max(1, intervalSeconds));
+        if (elapsed < minCooldown) return null;
 
         // 最後の1枚は変化後を確かめるために残す。古い変化や既に扱った場面は選ばない。
         int peak = -1;
@@ -103,11 +120,12 @@ internal sealed class SceneChanges
         TimedImage Image(int i)
         {
             var frame = _samples[i].Frame;
-            return new(frame.At - now.At, new("image/jpeg", Convert.ToBase64String(frame.Jpeg)));
+            return new(frame.At - now.At, new("image/jpeg", Convert.ToBase64String(frame.EncodeJpeg())));
         }
         var sequence = new SceneSequence(peak >= 0 ? "変化" : _last is null ? "初回" : _retry ? "再試行" : "緩やかな変化",
             peak >= 0 ? _samples[peak].Change : drift, [Image(before), Image(middle), Image(_samples.Count - 1)]);
-        _last = now with { Jpeg = [] };
+        // 比較用の小さなサムネイルだけを残し、生ピクセル／JPEG 参照を解放する
+        _last = now with { EncodeJpeg = static () => [] };
         _retry = false;
         return sequence;
     }

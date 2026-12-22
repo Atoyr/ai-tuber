@@ -178,6 +178,7 @@ public sealed class CommentarySessionHost : IAsyncDisposable
                 // Never fall back to a saved cloud provider when the local server is unavailable.
                 chatClient = localVision();
                 effective = effective with { LlmProvider = "local", LlmModel = LocalVisionClient.Model };
+                AttachUsage(chatClient, "local", LocalVisionClient.Model, text => Emit(new CommentaryLogMessage(DateTimeOffset.Now, "warn", text)));
             }
             else
             {
@@ -331,8 +332,16 @@ public sealed class CommentarySessionHost : IAsyncDisposable
                 }
                 try
                 {
-                    byte[] jpeg = capture is WgcWindowCapture wgc ? await wgc.SampleAsync(ct) : capture.CaptureJpeg();
-                    scenes.Add(SceneSample.Decode(clock.Elapsed, jpeg));
+                    if (capture is WgcWindowCapture wgc)
+                    {
+                        var raw = await wgc.SampleRawFrameAsync(ct);
+                        scenes.Add(SceneSample.FromRaw(clock.Elapsed, raw));
+                    }
+                    else
+                    {
+                        byte[] jpeg = capture.CaptureJpeg();
+                        scenes.Add(SceneSample.Decode(clock.Elapsed, jpeg));
+                    }
                     failed = false;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)

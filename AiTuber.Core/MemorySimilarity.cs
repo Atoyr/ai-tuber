@@ -44,6 +44,14 @@ public static class MemorySimilarity
         "くなかった", "なかった", "ませんでした", "ません", "くない", "ないです", "ない",
     ];
 
+    // 語幹に「ない」を含む非否定の形容詞 (誤って否定文扱いしないための除外語尾)
+    private static readonly string[] NonNegativeNaiWords =
+    [
+        "少ない", "すくない", "危ない", "あぶない", "切ない", "せつない",
+        "儚い", "はかない", "幼い", "おさない", "拙い", "つたない",
+        "汚い", "きたない", "情けない", "なさけない",
+    ];
+
     private static readonly string[] EnglishNegations = ["not", "no", "never", "dont", "doesnt", "didnt", "isnt", "wasnt", "cant", "cannot", "wont"];
 
     // (否定側, 肯定側)。否定側を肯定側に置き換えて極性を反転する。正規化 (ひらがな化) 後の表記で持つ。
@@ -129,13 +137,27 @@ public static class MemorySimilarity
         foreach (string marker in JapaneseNegations)
         {
             int index = core.LastIndexOf(marker, StringComparison.Ordinal);
-            // 短い「ない」は語の一部 (少ない・危ない) と区別できないため、文末付近 (後ろ 3 文字以内) だけを否定とみなす
+            // 短い「ない」は語の一部 (少ない・危ない・切ない等) と区別できないため、文末付近かつ非否定語を除外する
             if (index < 0 || (marker.Length <= 2 && index < core.Length - marker.Length - 3)) continue;
+            if (marker == "ない" && IsNonNegativeNai(core, index)) continue;
             core = core.Remove(index, marker.Length);
             negative = !negative;
             break;
         }
         return (core, negative);
+    }
+
+    private static bool IsNonNegativeNai(string core, int naiIndex)
+    {
+        int end = naiIndex + 2;
+        foreach (string word in NonNegativeNaiWords)
+        {
+            if (end >= word.Length && core.AsSpan(end - word.Length, word.Length).SequenceEqual(word))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>候補と既存記憶の関係を判定する。例外は投げない (判定不能は None ではなく呼び出し側が扱う)。</summary>

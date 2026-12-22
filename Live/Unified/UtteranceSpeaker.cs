@@ -20,6 +20,8 @@ public sealed record UtteranceResult(string SpokenText, int StartedSegments, int
 /// </summary>
 public sealed partial class UtteranceSpeaker
 {
+    private readonly ISynthesizer _synthesizer;
+    private readonly IAudioSink _sink;
     private readonly TtsPipeline _pipeline;
     private readonly AvatarSync _avatar;
     private readonly Action<LiveEvent> _raise;
@@ -29,8 +31,9 @@ public sealed partial class UtteranceSpeaker
 
     public UtteranceSpeaker(ISynthesizer synthesizer, IAudioSink sink, AvatarSync avatar, Action<LiveEvent> raise)
     {
-        _pipeline = new TtsPipeline(synthesizer ?? throw new ArgumentNullException(nameof(synthesizer)),
-                                    sink ?? throw new ArgumentNullException(nameof(sink)));
+        _synthesizer = synthesizer ?? throw new ArgumentNullException(nameof(synthesizer));
+        _sink = sink ?? throw new ArgumentNullException(nameof(sink));
+        _pipeline = new TtsPipeline(_synthesizer, _sink);
         _avatar = avatar ?? throw new ArgumentNullException(nameof(avatar));
         _raise = raise ?? throw new ArgumentNullException(nameof(raise));
     }
@@ -84,7 +87,8 @@ public sealed partial class UtteranceSpeaker
 
     // UnifiedSession moderates these exact transformed segments before handing them to the pipeline.
     internal async Task<UtteranceResult> SpeakAsync(string utteranceId,
-        IReadOnlyList<(SpeechSegment Segment, string Emotion)> segments, IReadOnlyList<string> anomalies, CancellationToken ct)
+        IReadOnlyList<(SpeechSegment Segment, string Emotion)> segments, IReadOnlyList<string> anomalies,
+        CancellationToken ct, ISynthesizer? synthesizerOverride = null)
     {
         foreach (string anomaly in anomalies)
         {
@@ -108,7 +112,8 @@ public sealed partial class UtteranceSpeaker
                     _raise(new SubtitleStarted(DateTimeOffset.Now, utteranceId, p.Index, p.Segment.Text, emotion));
                     break;
                 case PlaybackPhase.Completed:
-                    _avatar.OnPlaybackEnded();
+                    // 連続する文の合間で neutral に戻して表情がちらつかないよう、最終文の完了時のみ終了通知する
+                    if (p.Index == segments.Count - 1) _avatar.OnPlaybackEnded();
                     _raise(new SubtitleEnded(DateTimeOffset.Now, utteranceId, p.Index, "completed"));
                     break;
                 case PlaybackPhase.Cancelled:
@@ -126,9 +131,10 @@ public sealed partial class UtteranceSpeaker
         }
 
         Exception? error = null;
+        var pipeline = synthesizerOverride is null ? _pipeline : new TtsPipeline(synthesizerOverride, _sink);
         try
         {
-            await _pipeline.RunAsync(ToAsync(segments.Select(s => s.Segment)), Observe, ct);
+            await pipeline.RunAsync(ToAsync(segments.Select(s => s.Segment)), Observe, ct);
         }
         catch (Exception ex)
         {

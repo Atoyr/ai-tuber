@@ -140,4 +140,44 @@ public class SceneChangesTests
         Assert.Contains("history", parts[6].GetProperty("text").GetString());
         Assert.Throws<ArgumentException>(() => LocalVisionClient.CreateRequest("test", "", [frames[1], frames[0], frames[2]], "", 100));
     }
+
+    [Fact]
+    public void ShortIntervalRespectedForFastChangeCooldown()
+    {
+        var scenes = new SceneChanges();
+        for (int i = 0; i <= 11; i++)
+        {
+            scenes.Add(Frame(i, i == 11 ? 70 : 0));
+            var turn = scenes.Select(5);
+            if (i == 2) Assert.NotNull(turn);
+            else Assert.Null(turn);
+        }
+        // Tick 12 is 5.0s after tick 2 (>= intervalSeconds 5s, well under 10s), confirming the peak at tick 11.
+        scenes.Add(Frame(12));
+        var next = scenes.Select(5);
+        Assert.NotNull(next);
+        Assert.Equal("変化", next!.Reason);
+    }
+
+    [Fact]
+    public void DeferredJpegEncodingOnlyEncodesSelectedThreeFrames()
+    {
+        int encodeCalls = 0;
+        var scenes = new SceneChanges();
+        var staticPixels = Enumerable.Repeat(Color.Blue, 48 * 27).ToArray();
+        for (int i = 0; i < 20; i++)
+        {
+            int tick = i;
+            scenes.Add(new SceneSample(TimeSpan.FromMilliseconds(tick * 500), () =>
+            {
+                Interlocked.Increment(ref encodeCalls);
+                return [(byte)tick];
+            }, new Size(448, 240), staticPixels));
+            var turn = scenes.Select(30);
+            if (i == 2) Assert.NotNull(turn);
+            else Assert.Null(turn);
+        }
+        // Only the 3 frames picked on tick 2 are encoded; the remaining 17 frames never encode JPEG.
+        Assert.Equal(3, encodeCalls);
+    }
 }

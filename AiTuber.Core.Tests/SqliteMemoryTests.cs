@@ -470,4 +470,29 @@ public sealed class SqliteMemoryTests : IDisposable
         Assert.Empty(shorter.Recall(new("nebula", MemoryAudience.Live)));
         Assert.Equal(before, File.ReadAllBytes(store.DatabasePath));
     }
+
+    [Fact]
+    public void UpdateLegacyAssignsSequenceAboveExistingCandidates()
+    {
+        var store = Store();
+        var candidate = store.AddCandidate("配信の出来事", "s", "e", MemoryAudience.Live);
+        var candidate2 = store.AddCandidate("別の出来事", "s", "e2", MemoryAudience.Live);
+        store.UpdateLegacy(d => d.RecentTweets.Insert(0, "最新ツイート"));
+
+        var tweetRow = Assert.Single(store.ReviewList(), r => r.Kind == "tweet");
+        Assert.True(tweetRow.Sequence > candidate2.Sequence,
+            $"Expected tweet sequence ({tweetRow.Sequence}) > candidate sequence ({candidate2.Sequence})");
+        Assert.True(candidate2.Sequence > candidate.Sequence);
+    }
+
+    [Theory]
+    [InlineData("この曲はすごく切ない")]
+    [InlineData("夜道は危ない")]
+    [InlineData("今日はコメントが少ない")]
+    [InlineData("夕焼けが儚い")]
+    public void PolarityDoesNotMisclassifyLexicalNaiAdjectivesAsNegative(string text)
+    {
+        var (_, negative) = MemorySimilarity.Polarity(text);
+        Assert.False(negative);
+    }
 }
